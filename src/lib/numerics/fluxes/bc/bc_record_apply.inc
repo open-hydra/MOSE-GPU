@@ -33,6 +33,11 @@
                      ! opposite-k cells + rotates donor (v,w) by delthe — no ghost)
             call BC_Rotational_Periodic_Eul ( PWARG, r, dl_f, nb1_, nb2_, nb3_, &
                                                   Im, Jm, Km, Fm, normal, area, delthe )
+            ! its viscous flux (MOSE_open main BC_Rotational_Periodic_Visc; 3D, face 6 only); the list path never gets here
+            ! (Lib_Multirate_Base mr_gather_bc_list keeps type 2 off the lists), so Mrec_/Mgho_ are those of bc_record_body.inc
+            if (VISC .and. seam_visc_dev == 1) &
+              call BC_Rotational_Periodic_Visc ( PWARG, r, Mrec_, Mgho_, ynrec_, yngho_, nb1_, nb2_, nb3_, &
+                                                 Im, Jm, Km, Fm, normal, area, delthe )
           case (3)   ! symmetry
             call BC_Symmetry_Eul ( PWARG, r, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, &
                                        normal, area, Bound_Dl, Int_Dl )

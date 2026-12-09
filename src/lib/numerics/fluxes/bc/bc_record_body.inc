@@ -58,5 +58,10 @@
           Mgho_  = m_f(:,:,Ig_,Jg_,Kg_); yngho_ = ynrec_
         else if ( bc_typ(idx) == 3 .or. bc_typ(idx) == 5 .or. bc_typ(idx) == 6 ) then
           Mrec_  = m_f(:,:,Im,Jm,Km);  ynrec_ = yn(Im,Jm,Km)
+        else if ( bc_typ(idx) == 2 ) then
+          ! the rotational periodic seam (BC_Rotational_Periodic_Visc, 3D: the record of face 6): the metric and wall distance
+          ! of the cell and of the source of its image, the cell next to the opposite k face (not turned: the routine turns it)
+          Mrec_  = m_f(:,:,Im,Jm,Km);  ynrec_ = yn(Im,Jm,Km)
+          Mgho_  = m_f(:,:,Im,Jm,nb3_-Km+1); yngho_ = yn(Im,Jm,nb3_-Km+1)
         end if
 #include "bc_record_apply.inc"

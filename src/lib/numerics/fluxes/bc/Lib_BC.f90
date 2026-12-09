@@ -25,6 +25,10 @@ module MOSE_Lib_BC
   !> The same operations on the same values in all three: the field must not change.
   integer, public :: conn_fast_dev = 2
   !$acc declare create(conn_fast_dev)
+  !> The viscous flux of the 3D rotational periodic seam (type 2, BC_Rotational_Periodic_Visc): 1 on (default), 0 off (the
+  !> seam inviscid, as before 12/11/2026). Mod_BC Setup_BC_Device reads MOSE_SEAM_VISC; 0 exists only for the gate.
+  integer, public :: seam_visc_dev = 1
+  !$acc declare create(seam_visc_dev)
 
 contains
 
@@ -2206,7 +2210,7 @@ contains
   !> rotates the donor-side (v,w) by the wedge angle delthe, then a connection-
   !> style HLLC. The pair is driven only from face 6 (Fm/=6 -> no-op, mirrors the
   !> host `if (Fm==6)`): the flux is applied to r(Km) AND, momentum rotated back
-  !> to the θ=0 frame, to r(Ks=1). Inviscid only (no host viscous periodic twin).
+  !> to the θ=0 frame, to r(Ks=1). The viscous flux of the same face: BC_Rotational_Periodic_Visc below.
   subroutine BC_Rotational_Periodic_Eul ( PWARG, r, dl_f, n1, n2, n3, Im, Jm, Km, Fm, &
                                               normal, area, delthe )
     !$acc routine seq
@@ -2327,6 +2331,112 @@ contains
     end if
 
   end subroutine BC_Rotational_Periodic_Eul
+
+
+  !> Device twin of BC_Rotational_Periodic_Visc of MOSE_open main (6910125, Lib_BC_Fluxes_Rotational.f90), 3D sector: the
+  !> viscous flux of the seam, computed once by the record of face 6 as an interior face between the cell (k = n3) and its
+  !> image, the cell next to face 5 (Ks = 1) turned forward by delthe (the ghost of Ghost_Axysimmetry behind face 6, and the
+  !> donor of BC_Rotational_Periodic_Eul). Gradient as the k faces of the interior kernel (diff_physics.inc): the k
+  !> difference image - cell, the i and j differences averaged over the row of the cell and the image row; the image row is
+  !> the source row turned (the k ghosts of the i and j ghost cells, the corners, are not filled). Face metric: the mean of
+  !> the metric of the cell and that of the image, the source metric turned (its rows are vectors: their y, z components
+  !> turned), as the interior faces and BC_Connection_Visc of this code (MOSE_open main: the stencil metric by default, with
+  !> mean the inverse of the mean of the inverses; equal on a mesh of revolution). Wall distance: the mean of the cell and
+  !> the source. The cell gets -F, the source the same flux with (F_v, F_w) turned back, as BC_Rotational_Periodic_Eul.
+  !> nk = 1 (2D wedge): not ported, no flux (MOSE_open main adds there the -tau_thetatheta/r momentum term).
+  subroutine BC_Rotational_Periodic_Visc ( PWARG, r, Mrec, Msrc, ynrec, ynsrc, n1, n2, n3, Im, Jm, Km, Fm, &
+                                           Normal, Area, delthe )
+    !$acc routine seq
+    use MOSE_Mod_Diffusive, only: Compute_Diffusive_Flux
+
+    implicit none
+    integer,  intent(in)    :: n1, n2, n3, Im, Jm, Km, Fm
+    real(R8), intent(in)    :: Normal(3), Area, delthe
+    integer,  intent(in)    :: ncw, nrw, boff, pi, pj, wroff
+    integer,  intent(in)    :: nur
+    real(R8), intent(in)    :: ur(nur)
+    real(R8), intent(in)    :: w(ncw, nprim)
+    real(R8), intent(inout) :: wr(nrw, nprim)   ! Res var-last: coalesced residual WRITE target
+    real(R8), intent(inout) :: r(nprim, 1-gc:n1+gc, 1-gc:n2+gc, 1-gc:n3+gc)
+    real(R8), intent(in)    :: Mrec(3,3), Msrc(3,3)   !< m_f of the cell and of the source of its image (not turned)
+    real(R8), intent(in)    :: ynrec, ynsrc
+    integer  :: Ks, s, d, kk
+    real(R8) :: cd, sd, a2, a3, Waldis
+    real(R8) :: M(3,3), tmp(NPRIM_DEV)
+    real(R8) :: Prim_loc(NPRIM_DEV), Prim_img(NPRIM_DEV), Prim_avg(NPRIM_DEV)
+    real(R8) :: Visc_loc(NPRIM_DEV), Visc_img(NPRIM_DEV)
+    real(R8) :: Visc_ip(NPRIM_DEV), Visc_im(NPRIM_DEV), Visc_jp(NPRIM_DEV), Visc_jm(NPRIM_DEV)
+    real(R8) :: Rot_ip(NPRIM_DEV), Rot_im(NPRIM_DEV), Rot_jp(NPRIM_DEV), Rot_jm(NPRIM_DEV)
+    real(R8) :: G(NPRIM_DEV,3), G2(NPRIM_DEV,3), Flux(NPRIM_DEV)
+
+    if (n3 == 1) return            ! 2D wedge: not ported (see above)
+    if (Fm /= 6) return            ! the record of face 6 computes the face for both cells
+    Ks = 1
+    cd = cos(delthe); sd = sin(delthe)
+
+    ! The cell and its image (the source turned forward: v' = v cos - w sin, w' = v sin + w cos, as the Euler twin)
+    do s = 1, nprim
+      Prim_loc(s) = PCELL(s,Im,Jm,Km); Prim_img(s) = PCELL(s,Im,Jm,Ks)
+    end do
+    a2 = Prim_img(nv); a3 = Prim_img(nw)
+    Prim_img(nv) = a2*cd - a3*sd; Prim_img(nw) = a2*sd + a3*cd
+    call Visc_Variables ( Prim_loc, Visc_loc )
+    call Visc_Variables ( Prim_img, Visc_img )
+
+    ! The row of the cell, and the image row (the source row, turned)
+    do s = 1, nprim; tmp(s) = PCELL(s,Im+1,Jm,Km); end do; call Visc_Variables ( tmp, Visc_ip )
+    do s = 1, nprim; tmp(s) = PCELL(s,Im-1,Jm,Km); end do; call Visc_Variables ( tmp, Visc_im )
+    do s = 1, nprim; tmp(s) = PCELL(s,Im,Jm+1,Km); end do; call Visc_Variables ( tmp, Visc_jp )
+    do s = 1, nprim; tmp(s) = PCELL(s,Im,Jm-1,Km); end do; call Visc_Variables ( tmp, Visc_jm )
+    do s = 1, nprim; tmp(s) = PCELL(s,Im+1,Jm,Ks); end do; call Visc_Variables ( tmp, Rot_ip )
+    do s = 1, nprim; tmp(s) = PCELL(s,Im-1,Jm,Ks); end do; call Visc_Variables ( tmp, Rot_im )
+    do s = 1, nprim; tmp(s) = PCELL(s,Im,Jm+1,Ks); end do; call Visc_Variables ( tmp, Rot_jp )
+    do s = 1, nprim; tmp(s) = PCELL(s,Im,Jm-1,Ks); end do; call Visc_Variables ( tmp, Rot_jm )
+    a2 = Rot_ip(nv); a3 = Rot_ip(nw); Rot_ip(nv) = a2*cd - a3*sd; Rot_ip(nw) = a2*sd + a3*cd
+    a2 = Rot_im(nv); a3 = Rot_im(nw); Rot_im(nv) = a2*cd - a3*sd; Rot_im(nw) = a2*sd + a3*cd
+    a2 = Rot_jp(nv); a3 = Rot_jp(nw); Rot_jp(nv) = a2*cd - a3*sd; Rot_jp(nw) = a2*sd + a3*cd
+    a2 = Rot_jm(nv); a3 = Rot_jm(nw); Rot_jm(nv) = a2*cd - a3*sd; Rot_jm(nw) = a2*sd + a3*cd
+
+    ! Gradients in computational space: k across the face (cell -> image), i and j along it
+    do s = 1, nprim
+      G(s,3) = Visc_img(s) - Visc_loc(s)
+      G(s,1) = ( Visc_ip(s) - Visc_im(s) + Rot_ip(s) - Rot_im(s) ) * 0.25d0
+      G(s,2) = ( Visc_jp(s) - Visc_jm(s) + Rot_jp(s) - Rot_jm(s) ) * 0.25d0
+    end do
+
+    ! Face metric: the mean of the cell metric and the image metric (the source metric with its rows turned)
+    do d = 1, 3
+      a2 = Msrc(d,2); a3 = Msrc(d,3)
+      M(d,1) = 0.5d0*( Mrec(d,1) + Msrc(d,1) )
+      M(d,2) = 0.5d0*( Mrec(d,2) + a2*cd - a3*sd )
+      M(d,3) = 0.5d0*( Mrec(d,3) + a2*sd + a3*cd )
+    end do
+
+    ! ... and in physical space: G2(s,kk) = sum_d G(s,d) M(d,kk)
+    do kk = 1, 3
+      do s = 1, nprim
+        G2(s,kk) = G(s,1)*M(1,kk) + G(s,2)*M(2,kk) + G(s,3)*M(3,kk)
+      end do
+    end do
+
+    do s = 1, nprim
+      Prim_avg(s) = 0.5d0*( Prim_loc(s) + Prim_img(s) )
+    end do
+    Waldis = 0.5d0*( ynrec + ynsrc )
+    call Compute_Diffusive_Flux ( Prim_avg, G2, Area, Normal, Waldis, Flux )
+
+    ! The cell next to face 6 takes -F; the source next to face 5 +F with the momentum turned back to its frame
+    do s = 1, nprim
+      WRCELL(s,Im,Jm,Km) = WRCELL(s,Im,Jm,Km) - Flux(s)
+    end do
+    a2 = Flux(nv); a3 = Flux(nw)
+    Flux(nv) =  a2*cd + a3*sd
+    Flux(nw) = -a2*sd + a3*cd
+    do s = 1, nprim
+      WRCELL(s,Im,Jm,Ks) = WRCELL(s,Im,Jm,Ks) + Flux(s)
+    end do
+
+  end subroutine BC_Rotational_Periodic_Visc
 
 
   !> Device twin of Trapezoidal (isentropic cp/T integral). The host allocates a

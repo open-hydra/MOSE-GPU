@@ -542,9 +542,13 @@ contains
         WGCELL(s,Ig,Jg,Kg) = WGCELL(s,Im,Jm,Km)
       end do
     else
+      ! The cell next to the opposite k face, turned about x by -g3*delthe (MOSE_open main 07edee8, "turn the velocity,
+      ! do not reflect w"): w_g = -g3 v sin + w cos, as the 2D branch. The old w_g = v sin - g3 w cos was right behind
+      ! face 6 (g3 = -1) and the reflection of the turned w behind face 5 (g3 = +1): the k = 1|2 reconstruction and the
+      ! k derivatives of the viscous fluxes of the cells next to face 5 read it.
       Ks = n3 - Km + 1
       WGCELL(nv,Ig,Jg,Kg) = WGCELL(nv,Im,Jm,Ks) * cos(delthe) + g3 * WGCELL(nw,Im,Jm,Ks) * sin(delthe)
-      WGCELL(nw,Ig,Jg,Kg) = WGCELL(nv,Im,Jm,Ks) * sin(delthe) - g3 * WGCELL(nw,Im,Jm,Ks) * cos(delthe)
+      WGCELL(nw,Ig,Jg,Kg) = WGCELL(nv,Im,Jm,Ks) * sin(delthe) * (-g3) + WGCELL(nw,Im,Jm,Ks) * cos(delthe)
       do s = 1, nu
         WGCELL(s,Ig,Jg,Kg) = WGCELL(s,Im,Jm,Ks)
       end do

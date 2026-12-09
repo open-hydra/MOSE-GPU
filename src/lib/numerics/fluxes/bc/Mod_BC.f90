@@ -101,7 +101,7 @@ contains
     use MOSE_Global_m, only: nsc, nrans, nprim, ROTATING_FRAME
     use MOSE_Mod_MPI, only: is_local_block, mpi_size_, mpi_is_root
     use MOSE_Mod_GhostExchange, only: finalize_pg_tables
-    use MOSE_Lib_BC, only: conn_fast_dev
+    use MOSE_Lib_BC, only: conn_fast_dev, seam_visc_dev
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -127,6 +127,22 @@ contains
       !$acc update device(conn_fast_dev)
       if ( mpi_is_root ) write(*,'(A,I0)') ' [BC] mr-conn-fast (connection records: 0 as before, 1 face state once, 2 lean): ', &
                                            conn_fast_dev
+    end block
+
+    ! The viscous flux of the 3D rotational periodic seam (Lib_BC seam_visc_dev, BC_Rotational_Periodic_Visc): MOSE_SEAM_VISC =
+    ! 0 turns it off (the seam inviscid, as the builds before 12/11/2026; for the gate only), anything else or unset = on
+    block
+      character(8) :: env
+      integer :: ln, st
+      call get_environment_variable ( 'MOSE_SEAM_VISC', env, ln, st )
+      seam_visc_dev = 1
+      if ( st == 0 .and. ln > 0 ) then
+        if ( env(1:1) == '0' .or. env(1:1) == 'n' .or. env(1:1) == 'N' .or. env(1:1) == 'f' .or. env(1:1) == 'F' ) &
+          seam_visc_dev = 0
+      end if
+      !$acc update device(seam_visc_dev)
+      if ( mpi_is_root ) write(*,'(A,I0)') ' [BC] seam-visc (viscous flux of the 3D rotational periodic seam: 1 on, 0 off): ', &
+                                           seam_visc_dev
     end block
 
     allocate ( domain % bc_bi(nbnd), domain % bc_bj(nbnd), domain % bc_bk(nbnd), &
@@ -897,6 +913,7 @@ contains
                              BC_Inflow_Outflow, BC_Outlet, BC_Inflow_Nozzle, BC_Connection_Eul, &
                              BC_Connection_Visc, BC_Connection_Visc_fast, BC_Connection_Eul_lean, BC_Connection_Visc_lean, &
                              conn_fast_dev, BC_Rotational_Periodic_Eul, BC_Wall_Heat_dev, &
+                             seam_visc_dev, BC_Rotational_Periodic_Visc, &
                              BC_Wall_Temperature_dev
 
     implicit none
@@ -992,6 +1009,7 @@ contains
                              BC_Inflow_Outflow, BC_Outlet, BC_Inflow_Nozzle, BC_Connection_Eul, &
                              BC_Connection_Visc, BC_Connection_Visc_fast, BC_Connection_Eul_lean, BC_Connection_Visc_lean, &
                              conn_fast_dev, BC_Rotational_Periodic_Eul, BC_Wall_Heat_dev, &
+                             seam_visc_dev, BC_Rotational_Periodic_Visc, &
                              BC_Wall_Temperature_dev
     use MOSE_Field_m,  only: dboff, dpi, dpj
     use MOSE_Lib_Multirate_Base, only: mr_dn

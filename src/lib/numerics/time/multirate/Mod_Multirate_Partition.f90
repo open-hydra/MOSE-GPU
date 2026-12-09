@@ -4,7 +4,8 @@
 !>   lev   =  clamp( ceil(log2( s H / dtcap )), 0, L ),         H = mr-ratio * dt_min,
 !>   R1    :  the levels of two face neighbours differ by at most one (inside a block),
 !>   R2    :  across a block connection the two rows on each side take the largest of the four levels, so a connection
-!>            face never separates two levels (its flux is computed by both sides from ghosts; it is not telescoped),
+!>            face never separates two levels (its flux is computed by both sides from ghosts; it is not telescoped);
+!>            the same for the rows k = nk-1, nk, 1, 2 of a 3D rotational periodic seam inside a block,
 !>   cap   :  H <= min over the cells of dtcap 2**lev / s     (a cell the levels do not resolve shortens the macro step).
 !> Between two full partitions (at least every mr-repart macro steps) the levels are frozen and only the cap is refreshed
 !> from the new dtcap (a light step); the full partition runs again when the cap falls below mr-repart-hcap of the step
@@ -1107,13 +1108,14 @@ contains
 
 
   !> R2 on the host: the first two rows on both sides of every connection face (local pairs, then the rank seams through
-  !> the halo schedule) take the largest of their four levels. Returns the cells raised on this rank.
+  !> the halo schedule) take the largest of their four levels; so do the rows k = nk-1, nk, 1, 2 of a 3D rotational
+  !> periodic seam inside a block (type 2 on faces 5 / 6). Returns the cells raised on this rank.
   integer function mr_seam ( domain ) result ( nchg )
     use MOSE_Types_m
     use MOSE_Mod_MPI, only: is_local_block
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
-    integer :: b, p, c, bm, bs, m
+    integer :: b, p, c, bm, bs, m, idx, i, j, nk
     integer :: a1(3), a2(3), b1(3), b2(3)
     nchg = 0
     do b = 1, domain % nb
@@ -1133,6 +1135,23 @@ contains
         call mr_raise ( mrb(bm)%lev(a2(1),a2(2),a2(3)), m, nchg )
         call mr_raise ( mrb(bs)%lev(b1(1),b1(2),b1(3)), m, nchg )
         call mr_raise ( mrb(bs)%lev(b2(1),b2(2),b2(3)), m, nchg )
+      end do
+    end do
+    ! the 3D rotational periodic seam: its flux is computed once, by the face-6 record, and applied to the cells k = nk
+    ! and k = 1 (Lib_BC BC_Rotational_Periodic_Eul, stencil k = nk-1, nk | 1, 2); a stage sweeps the records whose
+    ! interior cell is of its level, so the two sides must share the level or the k = 1 side misses the seam flux
+    do b = 1, domain % nb
+      if (.not. is_local_block(b)) cycle
+      nk = domain % blk(b) % dim(3)
+      if ( nk < 2 .or. domain % bc_blk_hi(b) < domain % bc_blk_lo(b) ) cycle
+      do idx = domain % bc_blk_lo(b), domain % bc_blk_hi(b)
+        if ( domain % bc_typ(idx) /= 2 .or. domain % bc_bf(idx) /= 6 ) cycle
+        i = domain % bc_bi(idx); j = domain % bc_bj(idx)
+        m = max( mrb(b)%lev(i,j,nk-1), mrb(b)%lev(i,j,nk), mrb(b)%lev(i,j,1), mrb(b)%lev(i,j,2) )
+        call mr_raise ( mrb(b)%lev(i,j,nk-1), m, nchg )
+        call mr_raise ( mrb(b)%lev(i,j,nk),   m, nchg )
+        call mr_raise ( mrb(b)%lev(i,j,1),    m, nchg )
+        call mr_raise ( mrb(b)%lev(i,j,2),    m, nchg )
       end do
     end do
     call mr_seam_ranks ( domain, nchg )
