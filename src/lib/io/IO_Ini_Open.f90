@@ -83,6 +83,8 @@ contains
     if (.not. has(fini, gp, 'vnn-diff')) &
       call put(fini, gp, 'vnn-diff', '0', 'MOSE_open has no species-diffusion time-step limit')
     call copy(fini, sN, 'cfl-rise-threshold', gp, 'cfl-rise-threshold')
+    ! dt-rule (GPU key, also in [MOSE-Numerics]): additive = the time step of MOSE_open main; absent = min, the previous one
+    call copy(fini, sN, 'dt-rule',            gp, 'dt-rule')
     if (.not. has(fini, sN, 'time-accurate')) call stop_open('[' // trim(sN) // '] time-accurate is required')
     call copy(fini, sN, 'time-accurate',      gp, 'time-accurate')
 

@@ -605,6 +605,137 @@ contains
   end subroutine Fill_Ghost_Cubic_Extrapolation_blk
 
 
+  !> Ghost cells of the faces of type 667 (MOSE_open 410, Lib_Ghost Ghost_Q2D_Mapped), every layer, and bc_pg(:,1:2): the
+  !> state of the file at the stage time (q_val, Mod_BC_Q2D Q2D_Ghost_Values) where the file gives the variable, otherwise
+  !> the boundary cell up to p and, after p, the cell's values per unit mass at the density of the ghost,
+  !> (rho phi)_g = rho_g (rho phi)_1 / rho_1. One thread per face; each writes only its own ghost column.
+  subroutine Ghost_Q2D_Layers ( w, ncw, bc_pg, nbnd, bc_bi, bc_bj, bc_bk, bc_bf, n, q_idx, q_blk, q_has, q_val )
+    use MOSE_Parameters_m, only: guide
+    use MOSE_Field_m, only: dboff, dpi, dpj
+    implicit none
+    integer,  intent(in)    :: ncw, nbnd, n
+    real(R8), intent(inout) :: w(ncw, nprim)
+    real(R8), intent(inout) :: bc_pg(nprim, 6, nbnd)
+    integer,  intent(in)    :: bc_bi(nbnd), bc_bj(nbnd), bc_bk(nbnd), bc_bf(nbnd)
+    integer,  intent(in)    :: q_idx(n), q_blk(n), q_has(nprim, n)
+    real(R8), intent(in)    :: q_val(nprim, n)
+    integer  :: k, idx, b, boff, pi, pj, Im, Jm, Km, Fm, g, s
+    real(R8) :: pl(nprim), rho1, rhog
+
+    !$acc parallel loop gang vector present(w, bc_pg, bc_bi, bc_bj, bc_bk, bc_bf, q_idx, q_blk, q_has, q_val, &
+    !$acc&   dboff, dpi, dpj) private(idx, b, boff, pi, pj, Im, Jm, Km, Fm, g, s, pl, rho1, rhog)
+    do k = 1, n
+      idx = q_idx(k); b = q_blk(k)
+      boff = dboff(b); pi = dpi(b); pj = dpj(b)
+      Im = bc_bi(idx); Jm = bc_bj(idx); Km = bc_bk(idx); Fm = bc_bf(idx)
+      do s = 1, np
+        if ( q_has(s,k) == 1 ) then
+          pl(s) = q_val(s,k)
+        else
+          pl(s) = WGCELL(s,Im,Jm,Km)
+        end if
+      end do
+      if ( nprim > np ) then
+        rho1 = 0d0
+        rhog = 0d0
+        do s = 1, nsc
+          rho1 = rho1 + WGCELL(s,Im,Jm,Km)
+          rhog = rhog + pl(s)
+        end do
+        do s = np + 1, nprim
+          if ( q_has(s,k) == 1 ) then
+            pl(s) = q_val(s,k)
+          else
+            pl(s) = rhog * ( WGCELL(s,Im,Jm,Km) / rho1 )
+          end if
+        end do
+      end if
+      do g = 1, gc
+        do s = 1, nprim
+          WGCELL(s,Im-g*guide(Fm,1),Jm-g*guide(Fm,2),Km-g*guide(Fm,3)) = pl(s)
+        end do
+      end do
+      do s = 1, nprim
+        bc_pg(s,1,idx) = pl(s)
+        bc_pg(s,2,idx) = pl(s)
+      end do
+    end do
+  end subroutine Ghost_Q2D_Layers
+
+
+  !> The edges of the faces of type 667 and bc_pg(:,3:6), MOSE_open Lib_Ghost Fill_BC_Ghost_Q2D: at the edges of a face the
+  !> first ghost layer is copied one cell outward along the face, then the four tangential neighbours of the ghost cell go
+  !> into bc_pg(:,3:6). One launch per direction of the faces (fdir), as MOSE_open's one loop per direction: two faces of
+  !> type 667 of a block that meet at an edge both write the ghost cell of the edge and read it back.
+  subroutine Ghost_Q2D_Edges ( w, ncw, bc_pg, nbnd, bc_bi, bc_bj, bc_bk, bc_bf, n, q_idx, q_blk, q_dim, fdir )
+    use MOSE_Parameters_m, only: guide
+    use MOSE_Field_m, only: dboff, dpi, dpj
+    implicit none
+    integer,  intent(in)    :: ncw, nbnd, n, fdir
+    real(R8), intent(inout) :: w(ncw, nprim)
+    real(R8), intent(inout) :: bc_pg(nprim, 6, nbnd)
+    integer,  intent(in)    :: bc_bi(nbnd), bc_bj(nbnd), bc_bk(nbnd), bc_bf(nbnd)
+    integer,  intent(in)    :: q_idx(n), q_blk(n), q_dim(3, n)
+    integer  :: k, idx, b, boff, pi, pj, Im, Jm, Km, Fm, Ig, Jg, Kg, s, n1, n2, n3
+    integer  :: i1, j1, k1, i2, j2, k2, i3, j3, k3, i4, j4, k4
+
+    !$acc parallel loop gang vector present(w, bc_pg, bc_bi, bc_bj, bc_bk, bc_bf, q_idx, q_blk, q_dim, dboff, dpi, dpj) &
+    !$acc&   private(idx, b, boff, pi, pj, Im, Jm, Km, Fm, Ig, Jg, Kg, s, n1, n2, n3, &
+    !$acc&           i1, j1, k1, i2, j2, k2, i3, j3, k3, i4, j4, k4)
+    do k = 1, n
+      idx = q_idx(k)
+      Fm  = bc_bf(idx)
+      if ( (Fm + 1)/2 /= fdir ) cycle
+      b = q_blk(k)
+      boff = dboff(b); pi = dpi(b); pj = dpj(b)
+      Im = bc_bi(idx); Jm = bc_bj(idx); Km = bc_bk(idx)
+      n1 = q_dim(1,k); n2 = q_dim(2,k); n3 = q_dim(3,k)
+      Ig = Im - guide(Fm,1); Jg = Jm - guide(Fm,2); Kg = Km - guide(Fm,3)
+      i1 = Im; j1 = Jm; k1 = Km; i2 = Im; j2 = Jm; k2 = Km
+      i3 = Im; j3 = Jm; k3 = Km; i4 = Im; j4 = Jm; k4 = Km
+      select case (Fm)
+        case (1:2)
+          do s = 1, nprim
+            if ( Jm == 1 )  WGCELL(s,Ig,Jm-1,Km) = WGCELL(s,Ig,Jm,Km)
+            if ( Jm == n2 ) WGCELL(s,Ig,Jm+1,Km) = WGCELL(s,Ig,Jm,Km)
+            if ( Km == 1 )  WGCELL(s,Ig,Jm,Km-1) = WGCELL(s,Ig,Jm,Km)
+            if ( Km == n3 ) WGCELL(s,Ig,Jm,Km+1) = WGCELL(s,Ig,Jm,Km)
+          end do
+          i1 = Ig; j1 = Jm - 1; k1 = Km
+          i2 = Ig; j2 = Jm + 1; k2 = Km
+          i3 = Ig; j3 = Jm;     k3 = Km - 1
+          i4 = Ig; j4 = Jm;     k4 = Km + 1
+        case (3:4)
+          do s = 1, nprim
+            if ( Im == 1 )  WGCELL(s,Im-1,Jg,Km) = WGCELL(s,Im,Jg,Km)
+            if ( Im == n1 ) WGCELL(s,Im+1,Jg,Km) = WGCELL(s,Im,Jg,Km)
+            if ( Km == 1 )  WGCELL(s,Im,Jg,Km-1) = WGCELL(s,Im,Jg,Km)
+            if ( Km == n3 ) WGCELL(s,Im,Jg,Km+1) = WGCELL(s,Im,Jg,Km)
+          end do
+          i1 = Im - 1; j1 = Jg; k1 = Km
+          i2 = Im + 1; j2 = Jg; k2 = Km
+          i3 = Im;     j3 = Jg; k3 = Km - 1
+          i4 = Im;     j4 = Jg; k4 = Km + 1
+        case (5:6)
+          do s = 1, nprim
+            if ( Im == 1 )  WGCELL(s,Im-1,Jm,Kg) = WGCELL(s,Im,Jm,Kg)
+            if ( Im == n1 ) WGCELL(s,Im+1,Jm,Kg) = WGCELL(s,Im,Jm,Kg)
+            if ( Jm == 1 )  WGCELL(s,Im,Jm-1,Kg) = WGCELL(s,Im,Jm,Kg)
+            if ( Jm == n2 ) WGCELL(s,Im,Jm+1,Kg) = WGCELL(s,Im,Jm,Kg)
+          end do
+          i1 = Im - 1; j1 = Jm;     k1 = Kg
+          i2 = Im + 1; j2 = Jm;     k2 = Kg
+          i3 = Im;     j3 = Jm - 1; k3 = Kg
+          i4 = Im;     j4 = Jm + 1; k4 = Kg
+      end select
+      do s = 1, nprim
+        bc_pg(s,3,idx) = WGCELL(s,i1,j1,k1); bc_pg(s,4,idx) = WGCELL(s,i2,j2,k2)
+        bc_pg(s,5,idx) = WGCELL(s,i3,j3,k3); bc_pg(s,6,idx) = WGCELL(s,i4,j4,k4)
+      end do
+    end do
+  end subroutine Ghost_Q2D_Edges
+
+
   !> Cross-block connection ghost fill on w for ONE ordered (Bm,Bs) pair. Reads donor w
   !> (WSCELL, block-Bs offset), writes receiver w ghost (WMCELL, block-Bm offset) + bc_pg.
   !> Twin of Ghost_Connection_pair_acc; the two block slices live in the one P_flat via
@@ -961,12 +1092,14 @@ contains
     use MOSE_Lib_Metrics, only: delthe
     use MOSE_Mod_MPI, only: is_local_block
     use MOSE_Field_m,  only: P_flat, ncell_total, field_block_index_params
+    use MOSE_Mod_BC_Q2D, only: Q2D_Ghost_Values, q2d_n, q2d_idx, q2d_blk, q2d_has, q2d_dim, q2d_val, q2d_time, q2d_time_set
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     integer, intent(in), optional :: async_q
     logical, intent(in), optional :: skip_chimera
     logical :: skipc
-    integer :: b, p, Bm, Bs, q, ncw, boff, pi, pj, boff_m, pi_m, pj_m, boff_s, pi_s, pj_s
+    integer :: b, p, Bm, Bs, q, ncw, boff, pi, pj, boff_m, pi_m, pj_m, boff_s, pi_s, pj_s, fdir
+    real(R8) :: t_q
 
     q = acc_async_sync
     if (.not. wgm_checked) call wall_ghost_mode_init ( domain )
@@ -990,6 +1123,18 @@ contains
                                    domain % nbound, domain % bc_blk_lo(b), domain % bc_blk_hi(b), q )
     end do
 
+    ! MOSE_open 410 (667 here): the ghost layers of the mapped faces, the state of the file at the stage time, in the loop
+    ! of MOSE_open's local faces (Lib_Ghost Fill_Ghost_Cell). A case without such faces returns from Q2D_Ghost_Values at once
+    if ( q2d_n /= 0 ) then
+      t_q = domain % time
+      if ( q2d_time_set ) t_q = q2d_time
+      call Q2D_Ghost_Values ( domain, t_q )
+      if ( q2d_n > 0 ) &
+      call Ghost_Q2D_Layers ( P_flat, ncw, domain % bc_pg, domain % nbound, &
+                              domain % bc_bi, domain % bc_bj, domain % bc_bk, domain % bc_bf, &
+                              q2d_n, q2d_idx, q2d_blk, q2d_has, q2d_val )
+    end if
+
     do p = 1, domain % n_conn_pair
       Bm = domain % conn_pair_bm(p); Bs = domain % conn_pair_bs(p)
       call field_block_index_params(Bm, boff_m, pi_m, pj_m)
@@ -1001,6 +1146,15 @@ contains
                                      domain % conn_d11, domain % conn_d12, domain % conn_d21, domain % conn_d22, &
                                      domain % conn_pg, domain % conn_pair_lo(p), domain % conn_pair_hi(p), q )
     end do
+    ! MOSE_open 410: the edges of the mapped faces and their bc_pg(:,3:6), after every face's ghost layers and before the
+    ! transverse stencils of the connections (pass 2 below), which read the ghosts of the mapped faces at the edges
+    if ( q2d_n > 0 ) then
+      do fdir = 1, 3
+        call Ghost_Q2D_Edges ( P_flat, ncw, domain % bc_pg, domain % nbound, &
+                               domain % bc_bi, domain % bc_bj, domain % bc_bk, domain % bc_bf, &
+                               q2d_n, q2d_idx, q2d_blk, q2d_dim, fdir )
+      end do
+    end if
     ! MOSE_open Fill_Ghost_Cell pass 2: each pair kernel gathers the four transverse neighbours of its donor face cell into
     ! bc_pg(:,3:6) in the launch that writes its own ghosts, so a neighbour in the ghost strip of a LATER pair held the
     ! previous stage's value. Gathered again here, ONE launch over every entry, after all the ghost writes above (physical

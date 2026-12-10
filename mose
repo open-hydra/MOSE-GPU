@@ -97,7 +97,7 @@ OPEN_KEYS = {
 # The MOSE_open keys the code translates at start-up (IO_Ini_Open.f90): no warning for them in that dialect.
 OPEN_TRANSLATED = {
     'MOSE-Parameters': ('newrun', 'iter-threshold', 'time-threshold', 'res-threshold'),
-    'MOSE-Numerics': ('cfl', 'vnn', 'cfl-rise-threshold', 'time-accurate', 'time-scheme', 'integration-variables', 'irs',
+    'MOSE-Numerics': ('cfl', 'vnn', 'cfl-rise-threshold', 'dt-rule', 'time-accurate', 'time-scheme', 'integration-variables', 'irs',
                       'irs-beta', 'space-reconstruction', 'flux-limiter', 'shock-detector', 'riemann-solver',
                       'preconditioning-eps-min', 'preconditioning-Uref', 'preconditioning-Mach', 'preconditioning-Ur-min',
                       'preconditioning-Ur-factor', 'preconditioning-Ur-smooth'),

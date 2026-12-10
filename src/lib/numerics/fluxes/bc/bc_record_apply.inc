@@ -2,9 +2,10 @@
 ! per-block kernels (which derive them from their own arrays) and by the fused kernel (which reads
 ! them from the per-level gather), so the two paths cannot drift.
         select case (bc_typ(idx))
-          case (1, 666)   ! connection & chimera (donor data already in the receiver ghosts / bc_pg;
+          case (1, 666, 667)   ! connection & chimera (donor data already in the receiver ghosts / bc_pg;
                           ! chimera ghosts filled by Ghost_Chimera -- host BC_Fluxes routes 666
-                          ! through the connection twins identically)
+                          ! through the connection twins identically); 667 = MOSE_open 410, the ghost of the
+                          ! file (Ghost_Q2D_Layers/_Edges) and the Riemann flux of the connection, as MOSE_open
             call BC_Connection_Eul ( PWARG, r, beta_, dlc4_, nb1_, nb2_, nb3_, &
                                          Im, Jm, Km, Fm, normal, area )
             if (VISC) &

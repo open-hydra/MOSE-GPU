@@ -13,6 +13,12 @@ module MOSE_Mod_Explicit
   implicit none
 
   logical, save :: field_check_done      = .false.  ! Phase-2 field-map self-test runs once per run
+  ! MOSE_open Mod_Explicit: stage k of an explicit Runge-Kutta scheme of n_RK stages evaluates its right-hand side on an
+  ! approximation of the solution at t^n + RKtheta(n_RK,k)*dt: forward Euler 0; Heun 0, 1; SSP RK3 0, 1, 1/2.
+  ! Read by the boundary data of type 667 (MOSE_open 410) only: domain%time stays t^(n+1) during the stages.
+  real(R8), parameter :: RKtheta(3,3) = reshape([ 0._R8, 0._R8,  0._R8, &
+                                                  0._R8, 1._R8,  0._R8, &
+                                                  0._R8, 1._R8, 0.5_R8 ], shape(RKtheta), order=[2,1])
 
 contains
 
@@ -69,6 +75,7 @@ contains
                             field_update_P_flat_host, unpack_flat_to_P, &
                             field_update_PO_flat_host, unpack_flat_to_PO, &
                             field_add_R_to_R_flat
+    use MOSE_Mod_BC_Q2D, only: q2d_time, q2d_time_set
 
     implicit none
     integer, intent(in)                   :: MGL
@@ -79,10 +86,12 @@ contains
     ! Local
     logical  :: endsim, iosim, endmg, need_host_P, res_needs_host_P
     integer  :: i_rk, i_strang, b
-    real(R8) :: average(nres)
+    real(R8) :: average(nres), time_old
 
 
     config % change_MG = .false.
+    time_old = domain(level) % time   ! t^n: the stage times of the boundary data of type 667 (MOSE_open 410)
+    q2d_time_set = .false.
     domain(level) % iter = domain(level) % iter + 1
     config % iter_from_call = config % iter_from_call + 1
     config % iter_general   = config % iter_general + 1
@@ -115,6 +124,13 @@ contains
         ! more. w interior is maintained by Compute_dt's one-time init + Newstate + chemistry.
         !$omp single
         if (.not. field_is_allocated()) call field_alloc(domain(level))
+        ! Boundary data of type 667 (MOSE_open 410): in a time-accurate step the stage time of MOSE_open,
+        ! t^n + (i_strang - 1 + theta) * strangcoeff * dt (Carpenter et al., ICASE Report 93-83), strangcoeff = 1 / N_strang
+        if ( config % time_accurate .or. config % HYDRA_time_accurate ) then
+          q2d_time = time_old + ( real(i_strang - 1, R8) + RKtheta(obj_rk%n_RK, i_rk) ) &
+                                * ( 1._R8 / real(N_strang, R8) ) * domain(level) % dtglobal
+          q2d_time_set = .true.
+        end if
         !$omp end single
         call Fill_Ghost_Cell ( domain(level) )
         ! At substage (1,1) the interior cache

@@ -1561,7 +1561,7 @@ contains
     if (BC_Mach < 0d0) InOut = -1d0
 
     if (InOut >= 0d0) then
-      if (BC_pAmb == -3.14d0) then
+      if (BC_pAmb == -3.14d0 .or. BC_pAmb == -2.71d0) then   ! inlet markers of IO_BC_Open (-2.71: 405)
         error = 1
         return
       else
@@ -1569,7 +1569,7 @@ contains
                               Riem, Normal, Area, BC_pAmb, BC_rel_fac, BC_Sign, Flux, Fmass )
       end if
     else
-      if (BC_Mach > 1d0) then
+      if (BC_Mach > 1d0 .or. BC_pAmb == -2.71d0) then   ! 405: the supersonic closure at any Mach, as MOSE_open
         call BC_Supersonic_Inflow ( Bound_Prim, Int_Prim, modfm, modfm1, modfm2, BC_Mach, BC_p0, BC_T0, &
                                         BC_ci, BC_RANS, BC_rel_fac, BC_alpha, BC_beta, Normal, Area, Flux, Fmass )
       else if (BC_Mach < 1d0) then

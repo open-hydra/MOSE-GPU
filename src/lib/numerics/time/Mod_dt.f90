@@ -20,13 +20,15 @@ contains
     use MOSE_Field_m, only: field_is_allocated, field_alloc, pack_P_to_flat, field_update_P_flat_device
     use MOSE_Mod_Thermo_Cache, only: Thermo_Cache_rrt_blk, Thermo_Cache_visc_blk
     use MOSE_Lib_Preconditioning, only: obj_prec, ur_f, Prec_Alloc, Update_Derived_Variables
+    use MOSE_IO_RANS, only: obj_rans
+    use MOSE_Mod_SST, only: beta_star, beta_1, beta_2
     implicit none
 
     type(MOSE_domain_type), intent(inout) :: domain
     type(config_type), intent(inout)      :: config
     ! Local
     integer :: i, j, k, b
-    real(R8) :: dtcell, dtglobal, rampa_fac
+    real(R8) :: dtcell, dtglobal, rampa_fac, stiffc
     logical, save :: w_init_done = .false.   ! One-time seed of resident P_flat from the IC P
     character(len=8)  :: an_env
     logical, save :: an_done = .false.       ! MOSE_DT_ANAT: one-shot per-direction dt anatomy
@@ -62,6 +64,16 @@ contains
     ! every state update (Mod_Explicit); ur_f has one element otherwise
     call Prec_Alloc ()
     if ( obj_prec%enabled ) call Update_Derived_Variables ( domain, .true. )
+    ! dt-rule = additive (MOSE_open main): with explicit turbulence sources (time-accurate, point-implicit = false) the
+    ! bound of their stiffness enters the step, SST only: max(beta*, 2 max(beta_1, beta_2)) omega (SST_Stiffness_Bound)
+    stiffc = 0d0
+    if ( config%dt_additive ) then
+      if ( ndir /= 3 ) error stop 'dt-rule = additive: ported for 3-D meshes only (the wedge term of MOSE_open is not on the GPU)'
+      if ( RANS .and. config%time_accurate .and. .not. obj_rans%point_implicit ) then
+        if ( eddy_dev /= 1 ) error stop 'dt-rule = additive with explicit turbulence sources: the stiffness bound is ported for SST only'
+        stiffc = max ( beta_star, 2d0 * max ( beta_1, beta_2 ) )
+      end if
+    end if
     do b = 1, domain % nb
       if (.not. is_local_block(b)) cycle
       call Thermo_Cache_rrt_blk ( b, domain%blk(b)%dim, 1, domain%blk(b)%dim(1),   &
@@ -74,12 +86,14 @@ contains
       call Compute_dt_blk_mc ( b, domain%blk(b)%m_f, domain%blk(b)%dl_f,            &
              domain%blk(b)%rho_c, domain%blk(b)%Rg_c, domain%blk(b)%mil_c,            &
              domain%blk(b)%dtlocal, domain%blk(b)%dim, config%cfl, config%vnn,        &
-             rampa_fac, dtglobal, ur_f, size(ur_f), obj_prec%enabled, vnn_diff, sct_dev )
+             rampa_fac, dtglobal, ur_f, size(ur_f), obj_prec%enabled,                 &
+             config%dt_additive, stiffc, vnn_diff, sct_dev )
       else
       call Compute_dt_blk ( b, domain%blk(b)%m_f, domain%blk(b)%dl_f,               &
              domain%blk(b)%rho_c, domain%blk(b)%Rg_c, domain%blk(b)%mil_c,            &
              domain%blk(b)%dtlocal, domain%blk(b)%dim, config%cfl, config%vnn,        &
-             rampa_fac, dtglobal, ur_f, size(ur_f), obj_prec%enabled )
+             rampa_fac, dtglobal, ur_f, size(ur_f), obj_prec%enabled,                 &
+             config%dt_additive, stiffc )
       end if
     end do
     call mpi_allreduce_min_r8(dtglobal, domain % dtglobal)

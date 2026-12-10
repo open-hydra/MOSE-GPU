@@ -66,6 +66,11 @@ contains
               end if
             end do
           end block
+        case (667)
+          ! MOSE_open 410 (mapped Q2D state): device ghost from the file at the stage time (Ghost_Q2D_Layers/_Edges,
+          ! Mod_BC_Q2D) + the connection twins; local to the rank of its block
+          if (ROTATING_FRAME) &
+            error stop 'F4c device BC: 667 (MOSE_open 410) in a rotating frame not ported'
         case (1001)
           ! manifold mean connection: device source-face reduction + inflow twin.
           ! Single-rank only (the reduction reads the local w arena).
