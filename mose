@@ -99,7 +99,7 @@ OPEN_TRANSLATED = {
     'MOSE-Parameters': ('newrun', 'iter-threshold', 'time-threshold', 'res-threshold'),
     'MOSE-Numerics': ('cfl', 'vnn', 'cfl-rise-threshold', 'dt-rule', 'time-accurate', 'time-scheme', 'integration-variables', 'irs',
                       'multirate', 'mr-ratio', 'mr-safety', 'mr-wall-safety', 'mr-wall-rows', 'mr-lmax', 'mr-repart',
-                      'mr-repart-hcap', 'mr-print',
+                      'mr-repart-hcap', 'mr-print', 'mr-profile', 'mr-boxes', 'mr-list-level', 'mr-list-records-level', 'mr-ghost-near',
                       'irs-beta', 'space-reconstruction', 'flux-limiter', 'shock-detector', 'riemann-solver',
                       'preconditioning-eps-min', 'preconditioning-Uref', 'preconditioning-Mach', 'preconditioning-Ur-min',
                       'preconditioning-Ur-factor', 'preconditioning-Ur-smooth'),

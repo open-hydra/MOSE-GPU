@@ -95,6 +95,11 @@ contains
     call copy(fini, sN, 'mr-repart',          gs, 'mr-repart')
     call copy(fini, sN, 'mr-repart-hcap',     gs, 'mr-repart-hcap')
     call copy(fini, sN, 'mr-print',           gs, 'mr-print')
+    call copy(fini, sN, 'mr-profile',         gs, 'mr-profile')
+    call copy(fini, sN, 'mr-boxes',           gs, 'mr-boxes')
+    call copy(fini, sN, 'mr-list-level',      gs, 'mr-list-level')
+    call copy(fini, sN, 'mr-list-records-level', gs, 'mr-list-records-level')
+    call copy(fini, sN, 'mr-ghost-near',      gs, 'mr-ghost-near')
     if (.not. has(fini, sN, 'time-accurate')) call stop_open('[' // trim(sN) // '] time-accurate is required')
     call copy(fini, sN, 'time-accurate',      gp, 'time-accurate')
 

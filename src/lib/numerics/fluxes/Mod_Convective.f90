@@ -25,7 +25,7 @@ module MOSE_Mod_Convective
   use MOSE_Field_m,    only: P_flat, field_block_index_params
   implicit none
   private
-  public :: Convective_Flux
+  public :: Convective_Flux, Convective_Flux_List
 
   real(R8), parameter :: Runiv = 8314.46261815324d0   ! mirror FLINT_Lib_Thermodynamic Runiv (exact SI value)
 
@@ -411,6 +411,41 @@ contains
       end do
   end subroutine conv_cuf_k
 
+  !> Pass 1 over the face list of one direction of a multirate level (Mod_Fluxes Fluxes_List, Lib_Multirate_Base
+  !> mr_fl_type): the face of list position e between the cells c(e) and c(e) + sa(e), its widths and metric gathered by
+  !> position, beta = 1 (the list path runs without shock detector, where the box path's beta is 1 too). The physics is
+  !> conv_physics.inc, as in conv_cuf_i/j/k: the same face value, written at the face's list position.
+  attributes(global) launch_bounds(128) subroutine conv_cuf_list ( &
+       w, fh, ne, c, sa, dlg, fmg, ncell, SD, limv, rsv, urf, nur)
+    integer, value :: ncell, ne
+    logical, value :: SD
+    integer, value :: limv   ! the limiter id (lim_dev)
+    integer, value :: rsv    ! the Riemann solver id (rs_dev)
+    integer, value :: nur    ! the size of urf: ncell with prec, 1 otherwise
+    real(R8) :: urf(nur)
+    real(R8) :: w(ncell, nprim), fh(ne, nprim)
+    integer  :: c(ne), sa(ne)
+    real(R8) :: dlg(4, ne), fmg(4, ne)
+    integer :: e, s, c0, cm1, cp1, cp2, st
+    real(R8) :: dlc(-1:2), nrm(3), pm1(NPRIM_DEV), p0(NPRIM_DEV), pp1(NPRIM_DEV), pp2(NPRIM_DEV), res0(NPRIM_DEV)
+    real(R8) :: area, bet
+    include 'conv_decls.inc'
+    e = (blockIdx%x-1)*blockDim%x + threadIdx%x
+    if (e > ne) return
+      c0 = c(e); st = sa(e)
+      cm1 = c0 - st; cp1 = c0 + st; cp2 = c0 + 2*st
+      dlc(-1)=dlg(1,e); dlc(0)=dlg(2,e); dlc(1)=dlg(3,e); dlc(2)=dlg(4,e)
+      nrm(1)=fmg(1,e); nrm(2)=fmg(2,e); nrm(3)=fmg(3,e)
+      do s = 1, nprim
+        pm1(s)=w(cm1,s); p0(s)=w(c0,s); pp1(s)=w(cp1,s); pp2(s)=w(cp2,s)
+      end do
+      area = fmg(4,e); bet = 1d0
+      include 'conv_physics.inc'
+      do s = 1, nprim
+        fh(e, s) = res0(s)
+      end do
+  end subroutine conv_cuf_list
+
   ! ============================================================================
   ! HOST LAUNCHER — CUF pass-1 (host_data use_device) + OpenACC pass-2 (verbatim).
   ! Replaces Convective_Flux_w_blk when MOSE_CONV_W_CUF is ON.
@@ -493,6 +528,44 @@ contains
 
     end if
   end subroutine Convective_Flux
+
+
+  !> The convective pass 1 of a multirate level on its face lists (one launch per direction, over every local block).
+  subroutine Convective_Flux_List ( fl )
+    use MOSE_Lib_Preconditioning, only: Prec_Alloc
+    use MOSE_Lib_Multirate_Base, only: mr_fl_type
+    type(mr_fl_type), intent(inout) :: fl(3)
+    integer :: d
+    call cuf_init_tables()
+    call Prec_Alloc()
+    do d = 1, 3
+      if (fl(d)%n == 0) cycle
+      call conv_list_launch ( fl(d)%fh, fl(d)%c, fl(d)%sa, fl(d)%dl, fl(d)%fm, fl(d)%n )
+    end do
+  end subroutine Convective_Flux_List
+
+  subroutine conv_list_launch ( fh, c, sa, dlg, fmg, ne )
+    use MOSE_Global_m,   only: nprim
+    use MOSE_Field_m,    only: ncell_total
+    use MOSE_Lib_Limiters, only: SD_space_order, lim_dev
+    use MOSE_Lib_Riemann,  only: rs_dev
+    use MOSE_Lib_Preconditioning, only: ur_f
+    use openacc, only: acc_get_cuda_stream, acc_async_sync, acc_handle_kind
+    integer,  intent(in)    :: ne, c(ne), sa(ne)
+    real(R8), intent(in)    :: dlg(4, ne), fmg(4, ne)
+    real(R8), intent(inout) :: fh(ne, nprim)
+    integer :: nur, limv, rsv
+    logical :: SD
+    integer(kind=cuda_stream_kind) :: strm
+    type(dim3) :: grid, tblock
+    nur = size(ur_f)
+    SD = SD_space_order; limv = lim_dev; rsv = rs_dev
+    tblock = dim3(128, 1, 1); grid = dim3((ne + 127)/128, 1, 1)
+    strm = acc_get_cuda_stream(int(acc_async_sync, acc_handle_kind))   ! the sync queue's stream, as Convective_Flux
+    !$acc host_data use_device(P_flat, fh, c, sa, dlg, fmg, ur_f)
+    call conv_cuf_list<<<grid,tblock,0,strm>>>(P_flat, fh, ne, c, sa, dlg, fmg, ncell_total, SD, limv, rsv, ur_f, nur)
+    !$acc end host_data
+  end subroutine conv_list_launch
 
 
   ! ---- from Mod_Convective_W.f90 (MOSE_Mod_Convective) ----

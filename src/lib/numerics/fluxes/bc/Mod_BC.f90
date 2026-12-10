@@ -628,7 +628,8 @@ contains
     use MOSE_Field_m, only: P_flat, R_flat, ncell_total, field_is_allocated, field_alloc, &
                             pack_P_to_flat, field_update_P_flat_device, field_block_index_params
     use MOSE_Lib_Preconditioning, only: ur_f, Prec_Alloc
-    use MOSE_Lib_Multirate_Base, only: mr_block_active, mr_dt_sel
+    use MOSE_Lib_Multirate_Base, only: mr_block_active, mr_stage_on, mrb, obj_mr, mr_rec_on, mrbl
+    use MOSE_Global_m, only: gc, nprim
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -636,6 +637,13 @@ contains
     real(R8) :: delthe_l
     logical, save :: bc_tv_checked = .false., bc_has_tv_inlet = .false.
     integer  :: ncw, nrw, boff, pi, pj, wroff
+    ! the record list of a multirate stage; outside one a resident placeholder (the kernels loop over the ranges)
+    integer, allocatable, save :: lst0(:)
+    integer, parameter :: nz6(6) = 0
+    ! the list path: a resident stand-in for the per-block var-first r the record twins take (they never touch it), as
+    ! large as the largest block so the explicit-shape dummies conform
+    real(R8), allocatable, save :: r0(:,:)
+    integer :: f, l, nmax
     ! Stream count for the per-block async fan-out (unconditional since 2026-07-11).
     ! Default 2 = the measured A30 plateau; runtime env MOSE_BC_NQ overrides.
     integer, save :: bc_nq = -1
@@ -680,6 +688,10 @@ contains
     ! between there and here (flux only writes r), so NO pack here. boff/pi/pj are host
     ! scalars fetched per block; ncw = ncell_total.
     if (.not. field_is_allocated()) call field_alloc(domain)
+    if (.not. allocated(lst0)) then
+      allocate ( lst0(1) ); lst0 = 0
+      !$acc enter data copyin(lst0)
+    end if
     ncw = ncell_total; nrw = ncw
     call Prec_Alloc ()   ! ur_f (HLLC-PC at the boundary faces): ncell_total with prec, 1 element otherwise
     nur = size(ur_f)
@@ -692,12 +704,38 @@ contains
     ! Ghost-fill / bc_pg device writes (default queue) must complete before the async BC
     ! kernels READ bc_pg + the resident ghosts. One blanket wait covers every prior queue.
     !$acc wait
+    ! a list level of a multirate stage (mr-list-level): the level's records of every local block, one launch per block
+    ! face in face order (the per-cell order of the per-block launches), the values of the record body gathered by list
+    if ( mr_rec_on() ) then
+      if ( .not. allocated(r0) ) then
+        nmax = 1
+        do b = 1, domain % nb
+          if (is_local_block(b)) nmax = max( nmax, product(domain%blk(b)%dim + 2*gc) )
+        end do
+        allocate ( r0(nprim, nmax) ); r0 = 0.0_R8
+        !$acc enter data copyin(r0)
+      end if
+      l = obj_mr%lcur
+      do f = 1, 6
+        if ( mrbl(f,l)%n == 0 ) cycle
+        call BC_Fluxes_list ( P_flat, R_flat, ncw, nrw, ur_f, nur, r0, size(r0,2), &
+                              mrbl(f,l)%rec, mrbl(f,l)%rb, mrbl(f,l)%gn, mrbl(f,l)%gdl, mrbl(f,l)%gm, mrbl(f,l)%gy, &
+                              mrbl(f,l)%n, domain % bc_bi, domain % bc_bj, domain % bc_bk, domain % bc_bf, domain % bc_typ, &
+                              domain % nbound, domain % bc_mach, domain % bc_t0, domain % bc_p0, &
+                              domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
+                              domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
+                              domain % bc_tw, domain % bc_pg, delthe_l )
+      end do
+      !$acc wait
+      return
+    end if
     do b = 1, domain % nb
       if (.not. is_local_block(b)) cycle
       if (domain % bc_blk_hi(b) < domain % bc_blk_lo(b)) cycle
       if (.not. mr_block_active(b)) cycle   ! multirate stage: no cell of the stage's level in this block
       call field_block_index_params(b, boff, pi, pj); wroff = boff
       qarg = mod(b-1, bc_nq) + 1     ! blocks sharing a stream serialize (still race-free; just less concurrency)
+      if ( mr_stage_on() ) then      ! multirate stage: the records of the stage's level only (Mod_Multirate_Partition)
       call BC_Fluxes_blk ( PWPASS,   domain % blk(b) % r,   &
                                domain % blk(b) % fm1, domain % blk(b) % fm2, &
                                domain % blk(b) % fm3, domain % blk(b) % dl_f, &
@@ -710,7 +748,22 @@ contains
                                domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
                                domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
                                domain % bc_tw, domain % bc_pg, delthe_l, qarg, &
-                               domain % blk(b) % dtlocal, mr_dt_sel() )
+                               mrb(b)%bcl, size(mrb(b)%bcl), mrb(b)%bcn(:,obj_mr%lcur), mrb(b)%bco(:,obj_mr%lcur), .true. )
+      else
+      call BC_Fluxes_blk ( PWPASS,   domain % blk(b) % r,   &
+                               domain % blk(b) % fm1, domain % blk(b) % fm2, &
+                               domain % blk(b) % fm3, domain % blk(b) % dl_f, &
+                               domain % blk(b) % m_f, domain % blk(b) % yn,  &
+                               domain % blk(b) % beta, domain % blk(b) % dim, &
+                               domain % bc_bi, domain % bc_bj, domain % bc_bk, &
+                               domain % bc_bf, domain % bc_typ, domain % nbound, &
+                               domain % n_bf(b,1:6), domain % bc_blk_lo(b), &
+                               domain % bc_mach, domain % bc_t0, domain % bc_p0, &
+                               domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
+                               domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
+                               domain % bc_tw, domain % bc_pg, delthe_l, qarg, &
+                               lst0, 1, nz6, nz6, .false. )
+      end if
     end do
     ! Drain every per-block BC queue before downstream stages (Newstate/chemistry) read r/R_flat.
     !$acc wait
@@ -730,7 +783,7 @@ contains
   subroutine BC_Fluxes_blk ( PWARG, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, n, &
                                  bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, nbf6, off, &
                                  bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, &
-                                 bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, qb, dtl, hsel )
+                                 bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, qb, lst, nlst, lcnt, loff, uselist )
     use iso_fortran_env, only: R8 => real64
     use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw
     use MOSE_Lib_BC,   only: BC_Symmetry_Eul, BC_Symmetry_Visc, BC_Extrapolation, &
@@ -761,10 +814,11 @@ contains
     real(R8), intent(in)    :: bc_tw(nbnd)
     real(R8), intent(in)    :: bc_pg(nprim, 6, nbnd)
     real(R8), intent(in)    :: delthe   ! wedge angle (firstprivate scalar, type-2)
-    real(R8), intent(in)    :: dtl(n(1), n(2), n(3))   ! the cells' time step (dtlocal): the multirate level predicate
-    real(R8), intent(in)    :: hsel     ! > 0: only the records of the cells with dtl == hsel (a multirate level); else all
+    integer,  intent(in)    :: nlst, lst(nlst)        ! multirate stage: the records of the stage's level (Lib_Multirate_Base bcl)
+    integer,  intent(in)    :: lcnt(6), loff(6)       ! ... per launch g: lst(loff(g)+1 : loff(g)+lcnt(g))
+    logical,  intent(in)    :: uselist                ! t: the launches sweep the list; f: every record of their range
     ! Local
-    integer  :: f, idx, lo, hi, base, ierr, flo
+    integer  :: g, ng, glo(6), ghi(6), idx, lo, hi, e, nl_, ol_, ierr
     integer  :: Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik
     integer  :: Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_     ! 5r-b: derived here, not inside the routines
     real(R8) :: normal(3), area, Bound_Dl, Int_Dl, dlc4_(4)
@@ -773,10 +827,7 @@ contains
     ! is implicitly copy()d per launch (upload+download+sync); scalars ride the
     ! launch parameters for free.
     integer :: nb1_, nb2_, nb3_
-    logical :: active_
-    real(R8) :: hsel_
-    nb1_ = n(1); nb2_ = n(2); nb3_ = n(3); hsel_ = hsel
-    base = off - 1
+    nb1_ = n(1); nb2_ = n(2); nb3_ = n(3)
     ! BC FUSE opposite face pairs {1,2}{3,4}{5,6}: when the direction is non-degenerate
     ! (n_d>=2), the two faces write DISJOINT planes (face 2d-1 -> plane 1, face 2d -> plane
     ! n_d), so they run concurrently in ONE launch (6->3 launches, ~2x SM fill) with NO
@@ -784,6 +835,105 @@ contains
     ! corner on faces {1,3,5} accumulates in launch order 1->3->5, byte-identical to the
     ! 6-launch version (bit-exact + deterministic; golden 0.0). DEGENERATE direction (n_d=1)
     ! collapses opposite faces onto one plane -> would alias -> falls back to a per-face launch.
+    ! the launches: opposite faces fused (bc_launch_ranges); a multirate stage sweeps only its level's records of each range,
+    ! in the same launches and order (a range with none is not launched)
+    call bc_launch_ranges ( n, nbf6, off, ng, glo, ghi )
+    do g = 1, ng
+      lo = glo(g); hi = ghi(g)
+      if ( uselist ) then
+      nl_ = lcnt(g); ol_ = loff(g)
+      if ( nl_ == 0 ) cycle
+      !$acc parallel loop gang vector BCASYNC present(w, wr, ur, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, lst, &
+      !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
+      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg) &
+      !$acc&   private(idx, Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik, ierr, &
+      !$acc&           normal, area, Bound_Dl, Int_Dl, Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_, dlc4_, &
+      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_)
+      do e = 1, nl_
+        idx = lst(ol_ + e)
+#include "bc_record_body.inc"
+      end do
+      else
+      !$acc parallel loop gang vector BCASYNC present(w, wr, ur, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, &
+      !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
+      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg) &
+      !$acc&   private(Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik, ierr, &
+      !$acc&           normal, area, Bound_Dl, Int_Dl, Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_, dlc4_, &
+      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_)
+      do idx = lo, hi
+#include "bc_record_body.inc"
+      end do
+      end if
+    end do
+
+
+  end subroutine BC_Fluxes_blk
+
+
+  !> The boundary fluxes of a multirate list level over the records of one block face of every local block (Lib_Multirate_Base
+  !> mr_bl_type): per record the block's flat offset, row lengths and dims from the device tables, the values of
+  !> bc_record_body.inc from the gather, then bc_record_apply.inc -- the per-block kernel's work on the same record.
+  subroutine BC_Fluxes_list ( w, wr, ncw, nrw, ur, nur, r, nr, rec, rb, gn, gdl, gm, gy, ne, &
+                              bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, &
+                              bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, &
+                              bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe )
+    use iso_fortran_env, only: R8 => real64
+    use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw
+    use MOSE_Lib_BC,   only: BC_Symmetry_Eul, BC_Symmetry_Visc, BC_Extrapolation, &
+                             BC_Inflow_Outflow, BC_Outlet, BC_Inflow_Nozzle, BC_Connection_Eul, &
+                             BC_Connection_Visc, BC_Rotational_Periodic_Eul, BC_Wall_Heat_dev, &
+                             BC_Wall_Temperature_dev
+    use MOSE_Field_m,  only: dboff, dpi, dpj
+    use MOSE_Lib_Multirate_Base, only: mr_dn
+    implicit none
+    integer,  intent(in)    :: ncw, nrw, nur, nr, ne, nbnd
+    real(R8), intent(in)    :: w(ncw, nprim)
+    real(R8), intent(inout) :: wr(nrw, nprim)
+    real(R8), intent(in)    :: ur(nur)
+    real(R8), intent(inout) :: r(nprim, nr)
+    integer,  intent(in)    :: rec(ne), rb(ne)
+    real(R8), intent(in)    :: gn(4,ne), gdl(6,ne), gm(3,3,2,ne), gy(3,ne)
+    integer,  intent(in)    :: bc_bi(nbnd), bc_bj(nbnd), bc_bk(nbnd), bc_bf(nbnd), bc_typ(nbnd)
+    real(R8), intent(in)    :: bc_mach(nbnd), bc_t0(nbnd), bc_p0(nbnd), bc_relfac(nbnd)
+    real(R8), intent(in)    :: bc_alpha(nbnd), bc_beta(nbnd), bc_pamb(nbnd)
+    real(R8), intent(in)    :: bc_ci(nsc,nbnd), bc_rans(max(nrans,1),nbnd), bc_tvec(3,nbnd)
+    real(R8), intent(in)    :: bc_tw(nbnd)
+    real(R8), intent(in)    :: bc_pg(nprim, 6, nbnd)
+    real(R8), intent(in)    :: delthe
+    integer  :: e, idx, b, boff, pi, pj, wroff, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, ierr
+    real(R8) :: normal(3), area, Bound_Dl, Int_Dl, dlc4_(4)
+    real(R8) :: Mrec_(3,3), Mgho_(3,3), ynrec_, yngho_, beta_
+    !$acc parallel loop gang vector present(w, wr, ur, r, rec, rb, gn, gdl, gm, gy, dboff, dpi, dpj, mr_dn, &
+    !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
+    !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg) &
+    !$acc&   private(idx, b, boff, pi, pj, wroff, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, ierr, &
+    !$acc&           normal, area, Bound_Dl, Int_Dl, dlc4_, Mrec_, Mgho_, ynrec_, yngho_, beta_)
+    do e = 1, ne
+      idx = rec(e); b = rb(e)
+      boff = dboff(b); pi = dpi(b); pj = dpj(b); wroff = boff
+      nb1_ = mr_dn(1,b); nb2_ = mr_dn(2,b); nb3_ = mr_dn(3,b)
+      Im = bc_bi(idx); Jm = bc_bj(idx); Km = bc_bk(idx); Fm = bc_bf(idx)
+      normal(1) = gn(1,e); normal(2) = gn(2,e); normal(3) = gn(3,e); area = gn(4,e)
+      Bound_Dl = gdl(1,e); Int_Dl = gdl(2,e)
+      dlc4_(1) = gdl(3,e); dlc4_(2) = gdl(4,e); dlc4_(3) = gdl(5,e); dlc4_(4) = gdl(6,e)
+      Mrec_ = gm(:,:,1,e); Mgho_ = gm(:,:,2,e)
+      ynrec_ = gy(1,e); yngho_ = gy(2,e); beta_ = gy(3,e)
+#define dl_f r
+#include "bc_record_apply.inc"
+#undef dl_f
+    end do
+  end subroutine BC_Fluxes_list
+
+
+  !> The launches of BC_Fluxes_blk for a block: the record ranges glo(g)..ghi(g), g = 1..ng, in launch order. The records
+  !> of the block are grouped by face (nbf6, from off); the two faces of a direction share one launch when the direction is
+  !> not degenerate (n_d >= 2: they write disjoint planes), else each face is a launch. Also the multirate record lists
+  !> (Mod_Multirate_Partition) follow these ranges.
+  subroutine bc_launch_ranges ( n, nbf6, off, ng, glo, ghi )
+    integer, intent(in)  :: n(3), nbf6(6), off
+    integer, intent(out) :: ng, glo(6), ghi(6)
+    integer :: f, lo, hi, base, flo
+    ng = 0; glo = 0; ghi = -1; base = off - 1; flo = 0
     do f = 1, 6
       lo   = base + 1
       hi   = base + nbf6(f)
@@ -797,24 +947,9 @@ contains
         if (n(f/2) >= 2) lo = flo           ! extend the range back over the odd face
       end if
       if (hi < lo) cycle
-      active_ = .true.
-      if (.not. active_) cycle
-      !$acc parallel loop gang vector BCASYNC present(w, wr, ur, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, dtl, &
-      !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
-      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg) &
-      !$acc&   private(Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik, ierr, &
-      !$acc&           normal, area, Bound_Dl, Int_Dl, Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_, dlc4_, &
-      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_)
-      do idx = lo, hi
-        if ( hsel_ > 0.0_R8 ) then
-          if ( dtl(bc_bi(idx), bc_bj(idx), bc_bk(idx)) /= hsel_ ) cycle
-        end if
-#include "bc_record_body.inc"
-      end do
+      ng = ng + 1; glo(ng) = lo; ghi(ng) = hi
     end do
-
-
-  end subroutine BC_Fluxes_blk
+  end subroutine bc_launch_ranges
 
 
 end module MOSE_Mod_BC

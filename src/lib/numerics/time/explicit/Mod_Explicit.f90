@@ -76,7 +76,7 @@ contains
                             field_update_PO_flat_host, unpack_flat_to_PO, &
                             field_add_R_to_R_flat
     use MOSE_Mod_BC_Q2D, only: q2d_time, q2d_time_set
-    use MOSE_Lib_Multirate_Base, only: obj_mr
+    use MOSE_Lib_Multirate_Base, only: obj_mr, mr_ptoc
     use MOSE_Mod_Multirate, only: MR_Macro_Step
 
     implicit none
@@ -89,7 +89,16 @@ contains
     logical  :: endsim, iosim, endmg, need_host_P, res_needs_host_P
     integer  :: i_rk, i_strang, b
     real(R8) :: average(nres), time_old
+    integer(8) :: cq_
+    integer(8), save :: cq_end = -1_8
 
+    if ( obj_mr%profile ) then   ! mr-profile: the wall since the end of the previous step (the caller's print, probes, output)
+      if ( cq_end >= 0 ) then
+        call mr_ptoc ( obj_mr%tit(3), cq_end ); cq_ = cq_end
+      else
+        call system_clock ( cq_ )
+      end if
+    end if
 
     config % change_MG = .false.
     time_old = domain(level) % time   ! t^n: the stage times of the boundary data of type 667 (MOSE_open 410)
@@ -113,12 +122,17 @@ contains
         domain(level) % time = domain(level) % time + domain(level) % dtglobal 
       endif
     endif
+    if ( obj_mr%profile ) call mr_ptoc ( obj_mr%tit(1), cq_ )   ! Compute_dt, the partition included
      
 
     if ( obj_mr%drive ) then
     ! multirate = t: the levels over the macro step (Mod_Multirate) in place of the RK stages below; the partition and each
     ! cell's sub-step were set by Compute_dt and Set_Global_dt
     call MR_Macro_Step ( domain(level), config, External_Function, time_old )
+    if ( obj_mr%profile ) then
+      !$acc wait
+      call system_clock ( cq_ )
+    end if
     else
     !$omp parallel
     strang: do i_strang = 1, N_strang ! Strang splitting: L = L_rk(dt/2) * L_chem(dt) * L_rk(dt/2)
@@ -342,6 +356,9 @@ contains
     ! Broadcast simulation control from root to all ranks
     call mpi_bcast_integer(config % TODO)
     call mpi_bcast_logical(config % change_MG)
+    if ( obj_mr%profile ) then   ! the rest of the step: residual, host copies, the end tests
+      call mr_ptoc ( obj_mr%tit(2), cq_ ); cq_end = cq_
+    end if
       
   end subroutine Explicit_Step
 

@@ -26,6 +26,7 @@ This version keeps the scheme but none of the launch machinery of that branch:
 
 - The stage kernels sweep boxes of the stage's level and update only its cells.
 - The ghosts, boundary fluxes and sources are skipped on the blocks without cells of that level.
+- The boundary flux kernels run over lists of the boundary records of the level, rebuilt with the levels.
 
 ## Keys
 
@@ -40,8 +41,13 @@ In `[MOSE-scheme]` (GPU dialect) or `[MOSE-Numerics]` (MOSE_open dialect):
 | `mr-wall-rows` | 10 | rows of the wall margin |
 | `mr-lmax` | -1 | finest level (-1: from `mr-ratio` and the margins) |
 | `mr-repart` | 20 | the levels are rebuilt at least every `mr-repart` macro steps |
-| `mr-repart-hcap` | 0.8 | ... or when the cap of the frozen levels falls below this share of the step they were built for |
+| `mr-repart-hcap` | 0.8 | ... or when the cap of the frozen levels falls below this share of the step they gave at the full partition, scaled with the requested step since |
 | `mr-print` | 200 | interval, in macro steps, of the `[MR]` lines |
+| `mr-profile` | `f` | `t` times every call of the stages per level (a device wait after each call: a diagnostic, slower) |
+| `mr-boxes` | 8 | at most this many cell boxes per block and level the stage kernels sweep (1 to 64) |
+| `mr-list-level` | -1 | the levels from this one up run the whole stage (ghost fill, thermo cache, flux phase, boundary fluxes, wall ghosts, SST source, state update, state copy) on face, cell and record lists concatenated over the blocks, one launch per kernel and level (-1: all on the boxes; needs no shock detector, a viscous run and no 3D rotational periodic seam) |
+| `mr-list-records-level` | 0 | with `mr-list-level` >= 0, the levels from the smaller of the two up run the ghost fill, the boundary fluxes and the wall ghosts on the record lists of their level; below `mr-list-level` their faces and cells stay on the boxes (-1: as `mr-list-level`) |
+| `mr-ghost-near` | t | on a list level only the boundary and connection records that write a ghost the stage reads are filled, and only the cells of the coarser halos the stage reads are interpolated to its time (f: every record of the level's blocks and every coarser halo, as the boxes) |
 
 Supported:
 
@@ -54,6 +60,7 @@ The run stops with an error on:
 - chimera faces, more than one multigrid level.
 
 An iteration (`Iter =` in the log, `iter-threshold`) is one macro step.
+With `state-check = t` the check runs once per macro step, after its last stage, on every cell.
 
 ## Reading the `[MR]` lines
 
@@ -66,6 +73,8 @@ An iteration (`Iter =` in the log, `iter-threshold`) is one macro step.
 - **`C_p`:** the mean number of sub-steps per cell, `sum 2^lev / N`. The ideal gain against the explicit scheme is
   `R_eff / C_p`.
 - **`light` line:** a macro step that kept the levels of the last full partition.
+- **`wall s` line:** the wall since the start of the macro steps, of their stages and of the partition. With
+  `mr-profile = t` a table follows: per level, the mean milliseconds of each call of a stage.
 
 ## Gates
 

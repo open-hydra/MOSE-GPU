@@ -27,7 +27,7 @@ module MOSE_Mod_Diffusive
   use MOSE_Field_m,    only: P_flat, field_block_index_params
   implicit none
   private
-  public :: Diffusive_Flux
+  public :: Diffusive_Flux, Diffusive_Flux_List
   public :: Compute_Diffusive_Flux
 
   integer, parameter :: NTMAX = 10000
@@ -81,6 +81,15 @@ contains
 #undef DCUF_KI
 #undef DCUF_KJ
 #undef DCUF_KK
+  ! The multirate list twins (diff_cuf_list_kernel.inc): one kernel for the three directions of a level's face lists.
+#define DCUF_KL diff_cuf_list
+#include "diff_cuf_list_kernel.inc"
+#undef DCUF_KL
+#define MOSE_MCDIFF_KERNEL
+#define DCUF_KL diff_cuf_list_mc
+#include "diff_cuf_list_kernel.inc"
+#undef MOSE_MCDIFF_KERNEL
+#undef DCUF_KL
 
   ! ============================================================================
   ! HOST LAUNCHER — CUF pass-1 (host_data) + OpenACC pass-2 (diffusive sign).
@@ -339,6 +348,87 @@ contains
       end do ; end do ; end do
     end select
   end subroutine Diffusive_Face_Thermo_Fill
+
+
+  !> The diffusive pass 1 of a multirate level on its face lists (Mod_Fluxes Fluxes_List): per direction the face thermo
+  !> of the list (Diffusive_Face_Thermo_Fill_List), then the flux kernel, one launch each over every local block.
+  subroutine Diffusive_Flux_List ( fl )
+    use MOSE_Lib_Multirate_Base, only: mr_fl_type
+    type(mr_fl_type), intent(inout) :: fl(3)
+    integer :: d
+    if (.not. VISC) return
+    call dcuf_init_tables()
+    do d = 1, 3
+      if (fl(d)%n == 0) cycle
+      call Diffusive_Face_Thermo_Fill_List ( fl(d)%tf, fl(d)%c, fl(d)%sa, fl(d)%n, size(fl(d)%tf, 2) )
+      call diff_list_launch ( fl(d)%dfh, fl(d)%n, d, fl(d)%c, fl(d)%sa, fl(d)%sb, fl(d)%sc, fl(d)%fm, fl(d)%mm, fl(d)%yn, &
+                              fl(d)%tf, size(fl(d)%tf, 2) )
+    end do
+  end subroutine Diffusive_Flux_List
+
+  subroutine diff_list_launch ( dfh, ne, d, c, sa, sb, sc, fmg, mmg, yng, tf, ntf )
+    use MOSE_Global_m,   only: nprim, RANS
+    use MOSE_Field_m,    only: ncell_total, rho_c_f, T_c_f
+    use MOSE_Lib_RANS,   only: sc_dev, sct_dev, prt_dev, stress_dev, eddy_dev, mcdiff_dev
+    use openacc, only: acc_get_cuda_stream, acc_async_sync, acc_handle_kind
+    integer,  intent(in)    :: ne, d, ntf, c(ne), sa(ne), sb(ne), sc(ne)
+    real(R8), intent(in)    :: fmg(4, ne), mmg(3, 3, 2, ne), yng(2, ne), tf(ne, ntf)
+    real(R8), intent(inout) :: dfh(ne, nprim)
+    integer(kind=cuda_stream_kind) :: strm
+    type(dim3) :: grid, tblock
+    tblock = dim3(128, 1, 1); grid = dim3((ne + 127)/128, 1, 1)
+    strm = acc_get_cuda_stream(int(acc_async_sync, acc_handle_kind))   ! the sync queue's stream, as Diffusive_Flux
+    !$acc host_data use_device(P_flat, dfh, c, sa, sb, sc, fmg, mmg, yng, rho_c_f, T_c_f, tf)
+    if (mcdiff_dev) then
+    call diff_cuf_list_mc<<<grid,tblock,0,strm>>>(P_flat, dfh, ne, d, c, sa, sb, sc, fmg, mmg, yng, rho_c_f, T_c_f, &
+         tf, ncell_total, RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+    else
+    call diff_cuf_list<<<grid,tblock,0,strm>>>(P_flat, dfh, ne, d, c, sa, sb, sc, fmg, mmg, yng, rho_c_f, T_c_f, &
+         tf, ncell_total, RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+    end if
+    !$acc end host_data
+  end subroutine diff_list_launch
+
+  !> The face thermo of a face list (Diffusive_Face_Thermo_Fill on the faces of the list: the face of position e between
+  !> the cells c(e) and c(e) + sa(e)), the statements of the box fill verbatim.
+  subroutine Diffusive_Face_Thermo_Fill_List ( tf, c, sa, ne, ntf )
+    use MOSE_Global_m, only: nsc, np
+    use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, f_cp_dev, co_k_mi_lam_Wilke_dev, co_DS_expr_dev
+    use MOSE_Lib_RANS, only: mcdiff_dev, prl_dev
+    integer,  intent(in)    :: ne, ntf, c(ne), sa(ne)
+    real(R8), intent(inout) :: tf(ne, ntf)
+    integer  :: e, s, c1, c2, T_i, Tint(2)
+    real(R8) :: Prim(NPRIM_DEV), rho, Rgas, T, Tdiff, cp, mil, kl
+    real(R8) :: Dk(NPRIM_DEV)
+    logical  :: mcd_
+    mcd_ = mcdiff_dev
+    !$acc parallel loop gang vector present(P_flat, tf, c, sa) &
+    !$acc&  private(Prim, Tint, s, c1, c2, T_i, rho, Rgas, T, Tdiff, cp, mil, kl, Dk)
+    do e = 1, ne
+      c1 = c(e)
+      c2 = c1 + sa(e)
+      do s = 1, nsc
+        Prim(s) = 0.5_R8 * ( P_flat(c1,s) + P_flat(c2,s) )
+      end do
+      Prim(np) = 0.5_R8 * ( P_flat(c1,np) + P_flat(c2,np) )
+      call co_rotot_Rtot_dev ( Prim(1:nsc), rho, Rgas )
+      T = Prim(np) / ( rho * Rgas )
+      T_i = int(T)
+      Tdiff = T - T_i
+      Tint(1) = T_i
+      Tint(2) = T_i + 1
+      cp = f_cp_dev ( Prim(1:nsc), Tint, Tdiff, rho )
+      call co_k_mi_lam_Wilke_dev ( Prim(1:nsc), rho, Tint, Tdiff, mil, kl )
+      if (prl_dev > 0d0) kl = mil*cp/prl_dev   ! [MOSE-Physics] prandtl
+      tf(e,1) = rho; tf(e,2) = T; tf(e,3) = mil; tf(e,4) = kl; tf(e,5) = cp
+      if (mcd_) then
+        call co_DS_expr_dev ( Prim(1:nsc), rho, Tint, Tdiff, Prim(np), Dk(1:nsc) )
+        do s = 1, nsc
+          tf(e,5+s) = Dk(s)
+        end do
+      end if
+    end do
+  end subroutine Diffusive_Face_Thermo_Fill_List
 
 
 

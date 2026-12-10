@@ -81,7 +81,7 @@ contains
     use MOSE_Lib_IRS
     use MOSE_Mod_MPI, only: is_local_block
     use MOSE_Lib_IRS, only: IRS_apply
-    use MOSE_Lib_Multirate_Base, only: mr_block_active, mr_nbox, mr_get_box, mr_dt_sel
+    use MOSE_Lib_Multirate_Base, only: mr_block_active, mr_nbox, mr_get_box, mr_dt_sel, mr_check_now, mr_list_on, mrcl, obj_mr
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -103,6 +103,12 @@ contains
     ! (hsel; -1 updates every cell)
     hsel = mr_dt_sel()
     !$omp single
+    ! a list level of a multirate stage (mr-list-level): one launch over the level's cells of every local block
+    if ( mr_list_on() ) then
+      if ( mrcl(obj_mr%lcur)%n > 0 ) &
+        call Newstate_Conservative_list ( mrcl(obj_mr%lcur)%c, mrcl(obj_mr%lcur)%vol, mrcl(obj_mr%lcur)%n, hsel, &
+                                          strangcoeff, rk_coeff(irk), prescaled = obj_irs%IRS )
+    else
     do b = 1, domain % nb
       if ( .not. ( is_local_block(b) ) ) cycle
       if ( .not. mr_block_active(b) ) cycle
@@ -113,16 +119,16 @@ contains
                domain%blk(b)%dim, strangcoeff, rk_coeff(irk), lo, hi, hsel, prescaled = obj_irs%IRS )
       end do
     end do
-    if ( state_check ) then   ! the state check of MOSE_open (state-check key): a separate launch
+    end if
+    ! the state check of MOSE_open (state-check key): a separate launch. In a multirate step once, after the last stage of
+    ! level 0 (every level at the end of the macro step), on the whole block: a reduction per box and stage cost a host
+    ! read each, and a bad cell stops the run at most one macro step later
+    if ( state_check .and. mr_check_now() ) then
       !$acc wait
       do b = 1, domain % nb
         if ( .not. is_local_block(b) ) cycle
-        if ( .not. mr_block_active(b) ) cycle
-        do ib = 1, mr_nbox(b)
-          call mr_get_box ( b, ib, domain%blk(b)%dim, lo, hi )
-          call State_Check_blk ( b, domain%blk(b)%dim, nbad_, ib_, jb_, kb_, lo, hi )
-          if ( nbad_ > 0 ) call State_Check_report ( b, ib_, jb_, kb_, nbad_ )
-        end do
+        call State_Check_blk ( b, domain%blk(b)%dim, nbad_, ib_, jb_, kb_, (/1,1,1/), domain%blk(b)%dim )
+        if ( nbad_ > 0 ) call State_Check_report ( b, ib_, jb_, kb_, nbad_ )
       end do
     end if
     !$omp end single
@@ -292,6 +298,35 @@ contains
     !$acc end data
 
   end subroutine Newstate_Conservative_blk
+
+  !> The conservative Newstate on the cell list of a multirate level (list path): the body of Newstate_Conservative_blk
+  !> (newstate_cons_body.inc) per listed cell, dt = the level's sub-step (the dtlocal of every cell of the level), the
+  !> volume gathered by the list, the T seed from the flat thermo twin T_c_f (the same doubles as the block cache T_c).
+  subroutine Newstate_Conservative_list ( cl, vl, ne, dtlev, strang, rkc, prescaled )
+    use FLINT_Lib_Thermodynamic, only: h_tab, cp_tab, Ri_tab, f_Rtot, Tmin, Tmax
+    use MOSE_Field_m, only: T_c_f
+    integer,  intent(in) :: ne, cl(ne)
+    real(R8), intent(in) :: vl(ne), dtlev, strang, rkc
+    logical,  intent(in), optional :: prescaled
+    integer  :: e, s, T_i, it, c0
+    real(R8) :: rho, Rg, vmag, Tloc, Td, hmix, E0, dt
+    real(R8) :: energy, p_it, cv, enth, diff_en, T_it, h_s, cp_s
+    real(R8) :: dt_l, vol_l, tc_l
+    logical  :: ps_
+    integer  :: tmin_, tmax_
+    real(R8) :: p_l(nprim), po_l(nprim)
+    real(R8) :: consold(nprim), cons(nprim), res_l(nprim)
+    real(R8) :: dtlev_
+    ps_ = .false.; if (present(prescaled)) ps_ = prescaled
+    tmin_ = Tmin; tmax_ = Tmax; dtlev_ = dtlev
+    !$acc parallel loop gang vector present(P_flat, PO_flat, R_flat, T_c_f, cl, vl) &
+    !$acc&  private(p_l, po_l, consold, cons, res_l, c0, T_i, it, s, dt_l, vol_l, tc_l)
+    do e = 1, ne
+      c0 = cl(e)
+      dt_l = dtlev_; vol_l = vl(e); tc_l = T_c_f(c0)
+#include "newstate_cons_body.inc"
+    end do
+  end subroutine Newstate_Conservative_list
 
 
 

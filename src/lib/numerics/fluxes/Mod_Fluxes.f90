@@ -13,7 +13,7 @@ contains
     use MOSE_Field_m, only: field_is_allocated, field_alloc, pack_P_to_flat, field_update_P_flat_device, R_flat
     use MOSE_Mod_Convective, only: convective_alloc_fhat, Convective_assert_scheme
     use MOSE_Mod_Diffusive,  only: diffusive_alloc_fhat
-    use MOSE_Lib_Multirate_Base, only: mr_block_active
+    use MOSE_Lib_Multirate_Base, only: mr_block_active, mr_list_on
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -59,6 +59,13 @@ contains
     !   n>1  : field_sync_P_to_flat packs P -> P_flat (the multi-rank halo still fills P ghosts;
     !          halo on P_flat for the MPI path is future work).
 
+    ! multirate stage of a list level (mr-list-level): the flux phase on the level's lists, one launch per kernel over
+    ! every local block, the same face and cell values as the box sweep below
+    if ( mr_list_on() ) then
+      call Fluxes_List ()
+      return
+    end if
+
     do b = 1, domain % nb ! Loop over blocks
       if (.not. is_local_block(b)) cycle
       if (.not. mr_block_active(b)) cycle   ! multirate stage: no cell of the stage's level in this block
@@ -79,6 +86,63 @@ contains
     end do
 
   end subroutine Fluxes
+
+
+  !> The flux phase of a multirate stage on the lists of its level (Lib_Multirate_Base mr_fl_type / mr_cl_type, built by
+  !> Mod_Multirate_Partition mr_build_lists): the convective and diffusive pass 1 per direction, the telescoping on the
+  !> interface faces, pass 2 on the level's cells. Thirteen launches for the whole level instead of ~14 per (block, box).
+  subroutine Fluxes_List ()
+    use MOSE_Global_m, only: VISC
+    use MOSE_Mod_Convective, only: Convective_Flux_List
+    use MOSE_Mod_Diffusive,  only: Diffusive_Flux_List
+    use MOSE_Lib_Multirate_Base, only: obj_mr, mrfl, mrcl, MR_Iface_Update_List
+    implicit none
+    integer :: l
+    l = obj_mr%lcur
+    call Convective_Flux_List ( mrfl(:,l) )
+    call Diffusive_Flux_List ( mrfl(:,l) )
+    call MR_Iface_Update_List ( mrfl(:,l), VISC )
+    if ( mrcl(l)%n > 0 ) &
+      call Flux_Pass2_List ( mrcl(l)%c, mrcl(l)%pf, mrcl(l)%n, mrfl(1,l)%fh, mrfl(2,l)%fh, mrfl(3,l)%fh, &
+                             mrfl(1,l)%dfh, mrfl(2,l)%dfh, mrfl(3,l)%dfh, &
+                             size(mrfl(1,l)%fh,1), size(mrfl(2,l)%fh,1), size(mrfl(3,l)%fh,1) )
+  end subroutine Fluxes_List
+
+  !> Pass 2 on the cell list of a level: per cell the six faces of the lists (positions pf: i+, i-, j+, j-, k+, k-; 0 = a
+  !> boundary face) summed into R_flat in the order of pass2_body.inc -- convective i +,-, j +,-, k +,-, then, when VISC,
+  !> diffusive i -,+, j -,+, k -,+ -- the per-component chain of the box sweep, so the same R_flat.
+  subroutine Flux_Pass2_List ( cc, pf, ne, fh1, fh2, fh3, dfh1, dfh2, dfh3, n1f, n2f, n3f )
+    use MOSE_Global_m, only: nprim, VISC, NPRIM_DEV
+    use MOSE_Field_m,  only: R_flat
+    implicit none
+    integer,  intent(in) :: ne, n1f, n2f, n3f, cc(ne), pf(6, ne)
+    real(R8), intent(in) :: fh1(n1f, nprim), fh2(n2f, nprim), fh3(n3f, nprim)
+    real(R8), intent(in) :: dfh1(n1f, nprim), dfh2(n2f, nprim), dfh3(n3f, nprim)
+    integer  :: e, s, q, c0
+    logical  :: visc_l
+    real(R8) :: tmp(NPRIM_DEV)
+    visc_l = VISC
+    !$acc parallel loop gang vector present(R_flat, cc, pf, fh1, fh2, fh3, dfh1, dfh2, dfh3) private(s, q, c0, tmp)
+    do e = 1, ne
+      c0 = cc(e)
+      do s = 1, nprim; tmp(s) = 0d0; end do
+      q = pf(1,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) + fh1(q, s); end do; end if
+      q = pf(2,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) - fh1(q, s); end do; end if
+      q = pf(3,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) + fh2(q, s); end do; end if
+      q = pf(4,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) - fh2(q, s); end do; end if
+      q = pf(5,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) + fh3(q, s); end do; end if
+      q = pf(6,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) - fh3(q, s); end do; end if
+      if (visc_l) then
+        q = pf(1,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) - dfh1(q, s); end do; end if
+        q = pf(2,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) + dfh1(q, s); end do; end if
+        q = pf(3,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) - dfh2(q, s); end do; end if
+        q = pf(4,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) + dfh2(q, s); end do; end if
+        q = pf(5,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) - dfh3(q, s); end do; end if
+        q = pf(6,e); if (q > 0) then; do s = 1, nprim; tmp(s) = tmp(s) + dfh3(q, s); end do; end if
+      end if
+      do s = 1, nprim; R_flat(c0,s) = tmp(s); end do
+    end do
+  end subroutine Flux_Pass2_List
 
 
 
