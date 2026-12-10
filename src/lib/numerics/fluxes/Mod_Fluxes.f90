@@ -13,6 +13,7 @@ contains
     use MOSE_Field_m, only: field_is_allocated, field_alloc, pack_P_to_flat, field_update_P_flat_device, R_flat
     use MOSE_Mod_Convective, only: convective_alloc_fhat, Convective_assert_scheme
     use MOSE_Mod_Diffusive,  only: diffusive_alloc_fhat
+    use MOSE_Lib_Multirate_Base, only: mr_block_active
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -60,6 +61,7 @@ contains
 
     do b = 1, domain % nb ! Loop over blocks
       if (.not. is_local_block(b)) cycle
+      if (.not. mr_block_active(b)) cycle   ! multirate stage: no cell of the stage's level in this block
 
       call Fluxes_blk ( domain % blk(b) % P,     &
                         domain % blk(b) % r,     &
@@ -102,6 +104,7 @@ contains
     ! Diffusive flux: the CUF kernel reading the resident thermo cache (production,
     ! unconditional).
     use MOSE_Mod_Diffusive, only: Diffusive_Flux
+    use MOSE_Lib_Multirate_Base, only: mr_nbox, mr_get_box, MR_Iface_Update
 
     implicit none
     integer, intent(in) :: b   ! 1-based global block index (w slice, GPU device path)
@@ -138,7 +141,10 @@ contains
     ! is implicitly copy()d per launch (upload+download+sync); scalars ride the
     ! launch parameters for free.
     integer :: nb1_, nb2_, nb3_
+    ! The cells this call works on: the whole block, or in a multirate stage the boxes of the stage's level (Lib_Multirate_Base)
+    integer :: ib, nbx, lo(3), hi(3), bl1_, bh1_, bl2_, bh2_, bl3_, bh3_
     nb1_ = n(1); nb2_ = n(2); nb3_ = n(3)
+    nbx = mr_nbox(b)
 
     ! copy(Res): the host Res ghost cells are 0 and the reset kernel zeros only
     ! the INTERIOR, so copyout would leave the device Res ghosts uninitialized.
@@ -155,19 +161,23 @@ contains
     ! per-substage full-field var-first write (the "reset" share of this kernel)
     ! disappears and only the beta init remains.
     add_r = ROTATING_FRAME .or. soot
+    do ib = 1, nbx
+    call mr_get_box ( b, ib, n, lo, hi )
+    lo = max( lo - 1, 1 )   ! the face kernels read beta of the left cell of a face: one cell before the box
+    bl1_ = lo(1); bh1_ = hi(1); bl2_ = lo(2); bh2_ = hi(2); bl3_ = lo(3); bh3_ = hi(3)
     if (add_r) then
       !$acc parallel loop collapse(3) present(Res, beta)
-      do k = 1, nb3_
-      do j = 1, nb2_
-      do i = 1, nb1_
+      do k = bl3_, bh3_
+      do j = bl2_, bh2_
+      do i = bl1_, bh1_
         Res(:,i,j,k) = 0d0
         beta(i,j,k)  = 1d0
       end do ; end do ; end do
     else
       !$acc parallel loop collapse(3) present(beta)
-      do k = 1, nb3_
-      do j = 1, nb2_
-      do i = 1, nb1_
+      do k = bl3_, bh3_
+      do j = bl2_, bh2_
+      do i = bl1_, bh1_
         beta(i,j,k)  = 1d0
       end do ; end do ; end do
     end if
@@ -179,21 +189,22 @@ contains
       call field_block_index_params(b, boff_sd, pi_sd, pj_sd)
       sdid_ = sd_dev
       !$acc parallel loop collapse(3) present(P_flat, beta) private(c0_sd)
-      do k = 1, nb3_
-      do j = 1, nb2_
-      do i = 1, nb1_
+      do k = bl3_, bh3_
+      do j = bl2_, bh2_
+      do i = bl1_, bh1_
         c0_sd = boff_sd + (i+gc-1) + (j+gc-1)*pi_sd + (k+gc-1)*pi_sd*pj_sd + 1
         beta(i,j,k) = SD_beta ( sdid_, P_flat(c0_sd,np), P_flat(c0_sd-1,np), P_flat(c0_sd+1,np), P_flat(c0_sd-pi_sd,np), P_flat(c0_sd+pi_sd,np), &
                                     P_flat(c0_sd-pi_sd*pj_sd,np), P_flat(c0_sd+pi_sd*pj_sd,np) )
       end do ; end do ; end do
     else if (SD) then
       !$acc parallel loop collapse(3) present(Prim, beta)
-      do k = 1, nb3_
-      do j = 1, nb2_
-      do i = 1, nb1_
+      do k = bl3_, bh3_
+      do j = bl2_, bh2_
+      do i = bl1_, bh1_
         beta(i,j,k) = SD_Tramel ( Prim(np,i-1:i+1,j-1:j+1,k-1:k+1) )
       end do ; end do ; end do
     end if
+    end do
 
 
     ! The CONVECTIVE contribution comes from the var-last fhat
@@ -201,18 +212,35 @@ contains
     ! into the var-first Res just zeroed above; the diffusive contribution (also
     ! added above) and this convective contribution share the one Res. fm/dl/beta/Res
     ! are present in this data region; w/fhat are enter-data resident.
-    call Convective_Flux ( b, Res, fm1, fm2, fm3, dl, beta, n )
+    do ib = 1, nbx
+      call mr_get_box ( b, ib, n, lo, hi )
+      call Convective_Flux ( b, Res, fm1, fm2, fm3, dl, beta, n, lo, hi )
+    end do
 
     ! The DIFFUSIVE contribution comes from the var-last dfhat
     ! two-pass kernel reading the same resident P_flat + the cell caches/metric (present in
     ! this data region). It ADDS into the same var-first Res with the DIFFUSIVE sign
     ! (Res(left) -= Flux, Res(right) += Flux), so convective + diffusive share one Res.
     ! VISC-gated inside the kernel. M (== m_f), yn, rho_c, T_c are present (copyin above).
-    call Diffusive_Flux ( b, Res, fm1, fm2, fm3, M, yn, rho_c, T_c, n )
+    do ib = 1, nbx
+      call mr_get_box ( b, ib, n, lo, hi )
+      call Diffusive_Flux ( b, Res, fm1, fm2, fm3, M, yn, rho_c, T_c, n, lo, hi )
+    end do
+
+    ! Multirate: the flux telescoping at the level interfaces of the block, on the face buffers, before pass 2 reads them
+    ! (no-op outside a multirate stage)
+    if (VISC) then
+      call MR_Iface_Update ( b, fhat, fhat_j, fhat_k, dfhat, dfhat_j, dfhat_k, size(fhat,1), .true. )
+    else
+      call MR_Iface_Update ( b, fhat, fhat_j, fhat_k, fhat, fhat_j, fhat_k, size(fhat,1), .false. )
+    end if
 
     ! ONE fused pass-2 for the six directional scatters. Same sync queue as the
     ! six pass-1 launches above -> stream-ordered after all of them.
-    call Flux_Pass2_Fused ( b, n )
+    do ib = 1, nbx
+      call mr_get_box ( b, ib, n, lo, hi )
+      call Flux_Pass2_Fused ( b, n, lo, hi )
+    end do
 
     !$acc end data
 
@@ -234,28 +262,30 @@ contains
   !> The second pass of the flux phase: the six directional face fluxes of the block (fhat, fhat_j, fhat_k and the
   !> diffusive twins dfhat, written by the pass-1 kernels) scattered into the residual R_flat of every cell, in the
   !> order of pass2_body.inc (the order of the twelve additions fixes the result to the last bit).
-  subroutine Flux_Pass2_Fused ( b, n )
+  subroutine Flux_Pass2_Fused ( b, n, lo, hi )
     use MOSE_Global_m, only: gc, nprim, VISC, NPRIM_DEV
     use MOSE_Field_m,  only: R_flat, field_block_index_params
     use MOSE_Mod_Convective, only: fhat, fhat_j, fhat_k
     use MOSE_Mod_Diffusive,  only: dfhat, dfhat_j, dfhat_k
     implicit none
     integer, intent(in) :: b, n(3)
+    integer, intent(in) :: lo(3), hi(3)   ! the cells: the whole block, or a box of a multirate stage
     ! Local
-    integer  :: i, j, k, s, f, c0, boff, pi, pj, n1, n2, n3
+    integer  :: i, j, k, s, f, c0, boff, pi, pj, n1, n2, n3, lo1, hi1, lo2, hi2, lo3, hi3
     logical  :: visc_l
     real(R8) :: tmp(NPRIM_DEV)
 
     call field_block_index_params(b, boff, pi, pj)
     n1 = n(1); n2 = n(2); n3 = n(3)
+    lo1 = lo(1); hi1 = hi(1); lo2 = lo(2); hi2 = hi(2); lo3 = lo(3); hi3 = hi(3)
     visc_l = VISC
 
     !$acc parallel loop collapse(3) gang vector &
     !$acc&  present(R_flat, fhat, fhat_j, fhat_k, dfhat, dfhat_j, dfhat_k) &
     !$acc&  private(s, f, c0, tmp)
-    do k = 1, n3
-    do j = 1, n2
-    do i = 1, n1
+    do k = lo3, hi3
+    do j = lo2, hi2
+    do i = lo1, hi1
 #include "pass2_body.inc"
     end do; end do; end do
 

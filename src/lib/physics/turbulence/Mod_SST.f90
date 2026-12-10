@@ -41,11 +41,12 @@ contains
     use MOSE_Global_m, only: ROTATING_FRAME
     use MOSE_Lib_RotatingFrame, only: obj_rot
     use MOSE_Lib_SpalartShur, only: RC_Prepare
+    use MOSE_Lib_Multirate_Base, only: mr_block_active, mr_nbox, mr_get_box, mr_dt_sel
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     ! Local
-    integer :: b
+    integer :: b, ib, lo(3), hi(3)
 
     ! One launch (`!$omp single`): SST_Source_Terms runs inside the Mod_Explicit `!$omp parallel` region.
     !$omp single
@@ -61,6 +62,9 @@ contains
     else
     do b = 1, domain % nb
       if ( .not. ( is_local_block(b) ) ) cycle
+      if ( .not. mr_block_active(b) ) cycle   ! multirate stage: the boxes of the stage's level, its cells only
+      do ib = 1, mr_nbox(b)
+        call mr_get_box ( b, ib, domain%blk(b)%dim, lo, hi )
         call SST_Blk ( SSTPASS,                  &
                            domain % blk(b) % r,      &
                            domain % blk(b) % m_f,    &
@@ -72,7 +76,8 @@ contains
                            obj_rans % k_energy_coupling, &
                            ROTATING_FRAME,           &
                            obj_rot % Omega_vec,      &
-                           domain % blk(b) % dim )
+                           domain % blk(b) % dim, lo, hi, mr_dt_sel() )
+      end do
     end do
     end if
     !$omp end single
@@ -91,7 +96,7 @@ contains
   !>  - Grad rows are gathered into contiguous gradk_c/gradw_c before compute_F
   !>    (the nvfortran strided-section gotcha, same as SST_RANS_Diffusive_Flux).
   subroutine SST_Blk ( SSTARG, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, pimp, &
-                           k_energy_coupling, rotating_frame, omega_vec, n)
+                           k_energy_coupling, rotating_frame, omega_vec, n, lo, hi, hsel )
     use MOSE_Global_m
     use MOSE_Mod_Fluid, only: Strain_Tensor, Vorticity_Vector, Vorticity_Tensor
     use MOSE_Field_m, only: P_flat, R_flat, ncell_total, field_block_index_params, rho_c_f, mil_c_f
@@ -99,6 +104,8 @@ contains
     implicit none
     integer, intent(in) :: n(3)
     integer, intent(in) :: b
+    integer, intent(in) :: lo(3), hi(3)   ! the cells: the whole block, or a box of a multirate stage
+    real(kind=8), intent(in) :: hsel      ! > 0: only the cells with dtl == hsel (a multirate level); else all
     integer :: boff, pi, pj
     real(kind=8), dimension(nprim, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(inout) :: Res
     real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric
@@ -119,9 +126,10 @@ contains
     ! Dims as scalars -- a dummy array referenced inside the acc region
     ! is implicitly copy()d per launch (upload+download+sync); scalars ride the
     ! launch parameters for free.
-    integer :: nb1_, nb2_, nb3_
-    real(kind=8) :: ov1_, ov2_, ov3_
+    integer :: nb1_, nb2_, nb3_, lo1_, hi1_, lo2_, hi2_, lo3_, hi3_
+    real(kind=8) :: ov1_, ov2_, ov3_, hsel_
     nb1_ = n(1); nb2_ = n(2); nb3_ = n(3)
+    lo1_ = lo(1); hi1_ = hi(1); lo2_ = lo(2); hi2_ = hi(2); lo3_ = lo(3); hi3_ = hi(3); hsel_ = hsel
     ov1_ = omega_vec(1); ov2_ = omega_vec(2); ov3_ = omega_vec(3)
 
     call field_block_index_params(b, boff, pi, pj)
@@ -130,9 +138,12 @@ contains
     !$acc&  present(P_flat, R_flat, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
     !$acc&  private(Gtmp, Gradvel, Sij, Wij, vort, Grw, Grad, gradk_c, gradw_c, &
     !$acc&          Prod, Diss, Source, F)
-    do k = 1, n(3)
-    do j = 1, n(2)
-    do i = 1, n(1)
+    do k = lo3_, hi3_
+    do j = lo2_, hi2_
+    do i = lo1_, hi1_
+      if ( hsel_ > 0.0d0 ) then
+        if ( dtl(i,j,k) /= hsel_ ) cycle
+      end if
 
 #include "sst_body.inc"
 

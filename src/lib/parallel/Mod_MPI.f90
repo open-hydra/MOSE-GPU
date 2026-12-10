@@ -30,6 +30,7 @@ module MOSE_Mod_MPI
   public :: mpi_allreduce_min_r8
 
   public :: mpi_reduce_sum_r8_array
+  public :: mpi_allreduce_sum_r8_array
 
   public :: mpi_bcast_logical, mpi_bcast_integer
   public :: mpi_abort_all
@@ -274,6 +275,18 @@ contains
     call check_mpi_error(ierr)
 #endif
   end subroutine mpi_reduce_sum_r8_array
+
+
+  !> MPI_ALLREDUCE with MPI_SUM for an array of real(R8), in place: the sum on every rank.
+  subroutine mpi_allreduce_sum_r8_array(arr, n)
+    integer, intent(in)     :: n
+    real(R8), intent(inout) :: arr(n)
+#ifdef USE_MPI
+    integer :: ierr
+    call MPI_ALLREDUCE(MPI_IN_PLACE, arr, n, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
+    call check_mpi_error(ierr)
+#endif
+  end subroutine mpi_allreduce_sum_r8_array
 
 
   !> Broadcast a logical value from root (rank 0) to all ranks.

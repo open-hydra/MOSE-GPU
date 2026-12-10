@@ -87,13 +87,14 @@ contains
   ! Replaces Diffusive_Flux_w_blk when MOSE_DIFF_W_CUF is ON.
   ! ============================================================================
   subroutine Diffusive_Flux ( b, Res, fm1, fm2, fm3, M, yn, rho_c, T_c, &
-                                     n)
+                                     n, lo, hi )
     use MOSE_Global_m,   only: gc, nprim, nsc, nu, nv, nw, np, nt, nrans, RANS, VISC
     use MOSE_Field_m,    only: P_flat, R_flat, field_block_index_params, ncell_total, rho_c_f, T_c_f
     use MOSE_Lib_RANS,   only: sc_dev, sct_dev, prt_dev, stress_dev, eddy_dev, mcdiff_dev
     use openacc, only: acc_get_cuda_stream, acc_async_sync, acc_handle_kind
     integer, intent(in) :: b
     integer, dimension(3), intent(in) :: n
+    integer, dimension(3), intent(in) :: lo, hi   ! the cells whose faces are computed: the block, or a multirate box
     real(R8), dimension(nprim, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(inout) :: Res
     real(R8), dimension(4, 0:n(1), n(2), n(3)), intent(in) :: fm1
     real(R8), dimension(4, n(1), 0:n(2), n(3)), intent(in) :: fm2
@@ -115,11 +116,11 @@ contains
     strm = acc_get_cuda_stream(int(acc_async_sync, acc_handle_kind))
 
     ! ---- i-direction ----
-    o1 = 1; h1 = n1-1; o2 = 1; h2 = n2; o3 = 1; h3 = n3
+    o1 = max(lo(1)-1, 1); h1 = min(hi(1), n1-1); o2 = lo(2); h2 = hi(2); o3 = lo(3); h3 = hi(3)
     nfc_ = (h1-o1+1)*(h2-o2+1)*(h3-o3+1)
     if (nfc_ > 0) then
     grid = dim3((nfc_ + 127)/128, 1, 1)
-    call Diffusive_Face_Thermo_Fill ( b, 1, n)   ! sync-queue kernel: complete (or stream-ordered) before pass-1 reads tface
+    call Diffusive_Face_Thermo_Fill ( b, 1, n, o1, h1, o2, h2, o3, h3 )   ! sync-queue kernel: complete (or stream-ordered) before pass-1 reads tface
     !$acc host_data use_device(P_flat, dfhat, fm1, M, yn, rho_c_f, T_c_f, tface)
     if (mcdiff_dev) then
     call diff_cuf_i_mc<<<grid,tblock,0,strm>>>(P_flat, dfhat, fm1, M, yn, rho_c_f, T_c_f, tface, &
@@ -137,11 +138,11 @@ contains
 
     ! ---- j-direction ----
     end if
-    o1 = 1; h1 = n1; o2 = 1; h2 = n2-1; o3 = 1; h3 = n3
+    o1 = lo(1); h1 = hi(1); o2 = max(lo(2)-1, 1); h2 = min(hi(2), n2-1); o3 = lo(3); h3 = hi(3)
     nfc_ = (h1-o1+1)*(h2-o2+1)*(h3-o3+1)
     if (nfc_ > 0) then
     grid = dim3((nfc_ + 127)/128, 1, 1)
-    call Diffusive_Face_Thermo_Fill ( b, 2, n)
+    call Diffusive_Face_Thermo_Fill ( b, 2, n, o1, h1, o2, h2, o3, h3 )
     !$acc host_data use_device(P_flat, dfhat_j, fm2, M, yn, rho_c_f, T_c_f, tface)
     if (mcdiff_dev) then
     call diff_cuf_j_mc<<<grid,tblock,0,strm>>>(P_flat, dfhat_j, fm2, M, yn, rho_c_f, T_c_f, tface, &
@@ -156,11 +157,11 @@ contains
 
     ! ---- k-direction ----
     end if
-    o1 = 1; h1 = n1; o2 = 1; h2 = n2; o3 = 1; h3 = n3-1
+    o1 = lo(1); h1 = hi(1); o2 = lo(2); h2 = hi(2); o3 = max(lo(3)-1, 1); h3 = min(hi(3), n3-1)
     nfc_ = (h1-o1+1)*(h2-o2+1)*(h3-o3+1)
     if (nfc_ > 0) then
     grid = dim3((nfc_ + 127)/128, 1, 1)
-    call Diffusive_Face_Thermo_Fill ( b, 3, n)
+    call Diffusive_Face_Thermo_Fill ( b, 3, n, o1, h1, o2, h2, o3, h3 )
     !$acc host_data use_device(P_flat, dfhat_k, fm3, M, yn, rho_c_f, T_c_f, tface)
     if (mcdiff_dev) then
     call diff_cuf_k_mc<<<grid,tblock,0,strm>>>(P_flat, dfhat_k, fm3, M, yn, rho_c_f, T_c_f, tface, &
@@ -214,12 +215,13 @@ contains
   !> derivation, so only those are averaged. Faces are strictly interior (no ghost
   !> reads). Lazy alloc: nface_max is set by diffusive_alloc_fhat, which Fluxes
   !> runs before any per-block launcher reaches here.
-  subroutine Diffusive_Face_Thermo_Fill ( b, dir, n)
+  subroutine Diffusive_Face_Thermo_Fill ( b, dir, n, o1, h1, o2, h2, o3, h3 )
     use MOSE_Global_m, only: nsc, np
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, f_cp_dev, co_k_mi_lam_Wilke_dev, co_DS_expr_dev
     use MOSE_Lib_RANS, only: mcdiff_dev, prl_dev
     integer, intent(in) :: b, dir
     integer, dimension(3), intent(in) :: n
+    integer, intent(in) :: o1, h1, o2, h2, o3, h3   ! the faces of direction dir (the launcher's range)
     integer  :: i, j, k, s, f, c1, c2, boff, pi, pj, T_i, Tint(2)
     real(R8) :: Prim(NPRIM_DEV), rho, Rgas, T, Tdiff, cp, mil, kl
     real(R8) :: Dk(NPRIM_DEV)   ! DIFF_MC: the face D_k (co_DS_expr_dev), columns 6:5+nsc
@@ -248,9 +250,9 @@ contains
     case (1)
       !$acc parallel loop collapse(3) gang vector present(P_flat, tface) &
       !$acc&  private(Prim, Tint, s, f, c1, c2, T_i, rho, Rgas, T, Tdiff, cp, mil, kl, Dk)
-      do k = 1, n(3)
-      do j = 1, n(2)
-      do i = 1, nb1_-1
+      do k = o3, h3
+      do j = o2, h2
+      do i = o1, h1
         c1 = boff + (i+gc-1) + (j+gc-1)*pi + (k+gc-1)*pi*pj + 1
         c2 = c1 + 1
         do s = 1, nsc
@@ -278,9 +280,9 @@ contains
     case (2)
       !$acc parallel loop collapse(3) gang vector present(P_flat, tface) &
       !$acc&  private(Prim, Tint, s, f, c1, c2, T_i, rho, Rgas, T, Tdiff, cp, mil, kl, Dk)
-      do k = 1, n(3)
-      do j = 1, nb2_-1
-      do i = 1, n(1)
+      do k = o3, h3
+      do j = o2, h2
+      do i = o1, h1
         c1 = boff + (i+gc-1) + (j+gc-1)*pi + (k+gc-1)*pi*pj + 1
         c2 = c1 + pi
         do s = 1, nsc
@@ -308,9 +310,9 @@ contains
     case (3)
       !$acc parallel loop collapse(3) gang vector present(P_flat, tface) &
       !$acc&  private(Prim, Tint, s, f, c1, c2, T_i, rho, Rgas, T, Tdiff, cp, mil, kl, Dk)
-      do k = 1, nb3_-1
-      do j = 1, n(2)
-      do i = 1, n(1)
+      do k = o3, h3
+      do j = o2, h2
+      do i = o1, h1
         c1 = boff + (i+gc-1) + (j+gc-1)*pi + (k+gc-1)*pi*pj + 1
         c2 = c1 + pi*pj
         do s = 1, nsc

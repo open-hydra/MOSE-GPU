@@ -85,6 +85,16 @@ contains
     call copy(fini, sN, 'cfl-rise-threshold', gp, 'cfl-rise-threshold')
     ! dt-rule (GPU key, also in [MOSE-Numerics]): additive = the time step of MOSE_open main; absent = min, the previous one
     call copy(fini, sN, 'dt-rule',            gp, 'dt-rule')
+    ! multirate (GPU keys, also in [MOSE-Numerics]; MOSE_open has no multirate): Lib_Multirate_Base
+    call copy(fini, sN, 'multirate',          gs, 'multirate')
+    call copy(fini, sN, 'mr-ratio',           gs, 'mr-ratio')
+    call copy(fini, sN, 'mr-safety',          gs, 'mr-safety')
+    call copy(fini, sN, 'mr-wall-safety',     gs, 'mr-wall-safety')
+    call copy(fini, sN, 'mr-wall-rows',       gs, 'mr-wall-rows')
+    call copy(fini, sN, 'mr-lmax',            gs, 'mr-lmax')
+    call copy(fini, sN, 'mr-repart',          gs, 'mr-repart')
+    call copy(fini, sN, 'mr-repart-hcap',     gs, 'mr-repart-hcap')
+    call copy(fini, sN, 'mr-print',           gs, 'mr-print')
     if (.not. has(fini, sN, 'time-accurate')) call stop_open('[' // trim(sN) // '] time-accurate is required')
     call copy(fini, sN, 'time-accurate',      gp, 'time-accurate')
 

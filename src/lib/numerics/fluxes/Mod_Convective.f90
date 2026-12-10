@@ -415,7 +415,7 @@ contains
   ! HOST LAUNCHER — CUF pass-1 (host_data use_device) + OpenACC pass-2 (verbatim).
   ! Replaces Convective_Flux_w_blk when MOSE_CONV_W_CUF is ON.
   ! ============================================================================
-  subroutine Convective_Flux ( b, Res, fm1, fm2, fm3, dl, beta, n)
+  subroutine Convective_Flux ( b, Res, fm1, fm2, fm3, dl, beta, n, lo, hi )
     use MOSE_Global_m,   only: gc, nprim, nsc, nu, nv, nw, np
     use MOSE_Field_m,    only: P_flat, R_flat, field_block_index_params, ncell_total
     use MOSE_Lib_Limiters, only: SD_space_order, lim_dev
@@ -424,6 +424,7 @@ contains
     use openacc, only: acc_get_cuda_stream, acc_async_sync, acc_handle_kind
     integer, intent(in) :: b
     integer, dimension(3), intent(in) :: n
+    integer, dimension(3), intent(in) :: lo, hi   ! the cells whose faces are computed: the block, or a multirate box
     real(R8), dimension(nprim, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(inout) :: Res
     real(R8), dimension(4, 0:n(1), n(2), n(3)), intent(in) :: fm1
     real(R8), dimension(4, n(1), 0:n(2), n(3)), intent(in) :: fm2
@@ -456,8 +457,8 @@ contains
     ! queues are per host thread, so a multi-thread driver would break the ordering.
     strm = acc_get_cuda_stream(int(acc_async_sync, acc_handle_kind))
 
-    ! ---- i-direction (flat) ----
-    o1 = 1; h1 = n1-1; o2 = 1; h2 = n2; o3 = 1; h3 = n3
+    ! ---- i-direction (flat) ----   the interior i-faces of the cells lo..hi (face i between cells i and i+1)
+    o1 = max(lo(1)-1, 1); h1 = min(hi(1), n1-1); o2 = lo(2); h2 = hi(2); o3 = lo(3); h3 = hi(3)
     nfc_ = (h1-o1+1)*(h2-o2+1)*(h3-o3+1)
     if (nfc_ > 0) then
     grid = dim3((nfc_ + 127)/128, 1, 1)
@@ -470,7 +471,7 @@ contains
 
     ! ---- j-direction (flat) ----
     end if
-    o1 = 1; h1 = n1; o2 = 1; h2 = n2-1; o3 = 1; h3 = n3
+    o1 = lo(1); h1 = hi(1); o2 = max(lo(2)-1, 1); h2 = min(hi(2), n2-1); o3 = lo(3); h3 = hi(3)
     nfc_ = (h1-o1+1)*(h2-o2+1)*(h3-o3+1)
     if (nfc_ > 0) then
     grid = dim3((nfc_ + 127)/128, 1, 1)
@@ -481,7 +482,7 @@ contains
 
     ! ---- k-direction ----
     end if
-    o1 = 1; h1 = n1; o2 = 1; h2 = n2; o3 = 1; h3 = n3-1
+    o1 = lo(1); h1 = hi(1); o2 = lo(2); h2 = hi(2); o3 = max(lo(3)-1, 1); h3 = min(hi(3), n3-1)
     nfc_ = (h1-o1+1)*(h2-o2+1)*(h3-o3+1)
     if (nfc_ > 0) then
     grid = dim3((nfc_ + 127)/128, 1, 1)

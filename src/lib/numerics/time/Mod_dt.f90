@@ -22,6 +22,8 @@ contains
     use MOSE_Lib_Preconditioning, only: obj_prec, ur_f, Prec_Alloc, Update_Derived_Variables
     use MOSE_IO_RANS, only: obj_rans
     use MOSE_Mod_SST, only: beta_star, beta_1, beta_2
+    use MOSE_Lib_Multirate_Base, only: obj_mr
+    use MOSE_Mod_Multirate_Partition, only: MR_Partition
     implicit none
 
     type(MOSE_domain_type), intent(inout) :: domain
@@ -97,6 +99,8 @@ contains
       end if
     end do
     call mpi_allreduce_min_r8(dtglobal, domain % dtglobal)
+    ! multirate (t or census): the levels from these per-cell limits; with t the macro step replaces dtglobal
+    if ( obj_mr%active .and. config%time_accurate ) call MR_Partition ( domain, config )
     ! MOSE_DT_ANAT=<n>: at the n-th Compute_dt call, the per-direction ingredients of every cell's
     ! limit (diagnostic only). OUTPUT/dtanat_r<rank>.bin: per local block int32 b, n(3), then
     ! real32 an(1:6,:,:,:) = convective times dl/lambda (3) and viscous times rho dl^2/mu (3), then an(13) = hr_c.
@@ -263,11 +267,19 @@ contains
   subroutine Set_Global_dt ( domain )
     use MOSE_Types_m
     use MOSE_Mod_MPI, only: is_local_block
+    use MOSE_Lib_Multirate_Base, only: obj_mr
+    use MOSE_Mod_Multirate_Partition, only: MR_Set_Local_dt
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     ! Local
     integer :: b, i, j, k
+
+    ! multirate = t: each cell's own sub-step, the macro step / 2**level
+    if ( obj_mr%drive ) then
+      call MR_Set_Local_dt ( domain )
+      return
+    end if
 
     do b = 1, domain % nb
       if (.not. is_local_block(b)) cycle

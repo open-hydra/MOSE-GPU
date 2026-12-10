@@ -628,6 +628,7 @@ contains
     use MOSE_Field_m, only: P_flat, R_flat, ncell_total, field_is_allocated, field_alloc, &
                             pack_P_to_flat, field_update_P_flat_device, field_block_index_params
     use MOSE_Lib_Preconditioning, only: ur_f, Prec_Alloc
+    use MOSE_Lib_Multirate_Base, only: mr_block_active, mr_dt_sel
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -694,6 +695,7 @@ contains
     do b = 1, domain % nb
       if (.not. is_local_block(b)) cycle
       if (domain % bc_blk_hi(b) < domain % bc_blk_lo(b)) cycle
+      if (.not. mr_block_active(b)) cycle   ! multirate stage: no cell of the stage's level in this block
       call field_block_index_params(b, boff, pi, pj); wroff = boff
       qarg = mod(b-1, bc_nq) + 1     ! blocks sharing a stream serialize (still race-free; just less concurrency)
       call BC_Fluxes_blk ( PWPASS,   domain % blk(b) % r,   &
@@ -707,7 +709,8 @@ contains
                                domain % bc_mach, domain % bc_t0, domain % bc_p0, &
                                domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
                                domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
-                               domain % bc_tw, domain % bc_pg, delthe_l, qarg )
+                               domain % bc_tw, domain % bc_pg, delthe_l, qarg, &
+                               domain % blk(b) % dtlocal, mr_dt_sel() )
     end do
     ! Drain every per-block BC queue before downstream stages (Newstate/chemistry) read r/R_flat.
     !$acc wait
@@ -727,7 +730,7 @@ contains
   subroutine BC_Fluxes_blk ( PWARG, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, n, &
                                  bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, nbf6, off, &
                                  bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, &
-                                 bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, qb )
+                                 bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, qb, dtl, hsel )
     use iso_fortran_env, only: R8 => real64
     use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw
     use MOSE_Lib_BC,   only: BC_Symmetry_Eul, BC_Symmetry_Visc, BC_Extrapolation, &
@@ -758,6 +761,8 @@ contains
     real(R8), intent(in)    :: bc_tw(nbnd)
     real(R8), intent(in)    :: bc_pg(nprim, 6, nbnd)
     real(R8), intent(in)    :: delthe   ! wedge angle (firstprivate scalar, type-2)
+    real(R8), intent(in)    :: dtl(n(1), n(2), n(3))   ! the cells' time step (dtlocal): the multirate level predicate
+    real(R8), intent(in)    :: hsel     ! > 0: only the records of the cells with dtl == hsel (a multirate level); else all
     ! Local
     integer  :: f, idx, lo, hi, base, ierr, flo
     integer  :: Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik
@@ -769,7 +774,8 @@ contains
     ! launch parameters for free.
     integer :: nb1_, nb2_, nb3_
     logical :: active_
-    nb1_ = n(1); nb2_ = n(2); nb3_ = n(3)
+    real(R8) :: hsel_
+    nb1_ = n(1); nb2_ = n(2); nb3_ = n(3); hsel_ = hsel
     base = off - 1
     ! BC FUSE opposite face pairs {1,2}{3,4}{5,6}: when the direction is non-degenerate
     ! (n_d>=2), the two faces write DISJOINT planes (face 2d-1 -> plane 1, face 2d -> plane
@@ -793,13 +799,16 @@ contains
       if (hi < lo) cycle
       active_ = .true.
       if (.not. active_) cycle
-      !$acc parallel loop gang vector BCASYNC present(w, wr, ur, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, &
+      !$acc parallel loop gang vector BCASYNC present(w, wr, ur, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, dtl, &
       !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
       !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg) &
       !$acc&   private(Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik, ierr, &
       !$acc&           normal, area, Bound_Dl, Int_Dl, Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_, dlc4_, &
       !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_)
       do idx = lo, hi
+        if ( hsel_ > 0.0_R8 ) then
+          if ( dtl(bc_bi(idx), bc_bj(idx), bc_bk(idx)) /= hsel_ ) cycle
+        end if
 #include "bc_record_body.inc"
       end do
     end do

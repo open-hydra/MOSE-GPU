@@ -83,6 +83,7 @@ contains
   subroutine Extrapolate_Wall ( domain )
     use MOSE_Mod_MPI, only: is_local_block
     use MOSE_Field_m, only: field_block_index_params
+    use MOSE_Lib_Multirate_Base, only: mr_block_active
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     integer :: b
@@ -90,6 +91,7 @@ contains
     do b = 1, domain % nb
       if (.not. is_local_block(b)) cycle
       if (domain % bc_blk_hi(b) < domain % bc_blk_lo(b)) cycle
+      if (.not. mr_block_active(b)) cycle   ! multirate stage: no cell of the stage's level in this block
       ! var-last build: the consumers (SST_Blk + diffusive RANS flux) read the resident P_flat,
       ! NOT P. Every other BC ghost is written to w (Fill_Ghost_Cell_local); the wall ghost must
       ! be too, else the near-wall SST source reads a stale w ghost (writing P is invisible to it).
@@ -1093,6 +1095,7 @@ contains
     use MOSE_Mod_MPI, only: is_local_block
     use MOSE_Field_m,  only: P_flat, ncell_total, field_block_index_params
     use MOSE_Mod_BC_Q2D, only: Q2D_Ghost_Values, q2d_n, q2d_idx, q2d_blk, q2d_has, q2d_dim, q2d_val, q2d_time, q2d_time_set
+    use MOSE_Lib_Multirate_Base, only: mr_block_active
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     integer, intent(in), optional :: async_q
@@ -1108,9 +1111,11 @@ contains
     if (present(skip_chimera)) skipc = skip_chimera
     ncw = ncell_total
 
+    ! Multirate stage: only the ghosts of the blocks that hold cells of the stage's level (their kernels are the only readers)
     do b = 1, domain % nb
       if (.not. is_local_block(b)) cycle
       if (domain % bc_blk_hi(b) < domain % bc_blk_lo(b)) cycle
+      if (.not. mr_block_active(b)) cycle
       call field_block_index_params(b, boff, pi, pj)
       call Fill_Ghost_Cell_blk ( P_flat, ncw, boff, pi, pj, &
                                    domain % blk(b) % fm1, domain % blk(b) % fm2, domain % blk(b) % fm3, &
@@ -1137,6 +1142,7 @@ contains
 
     do p = 1, domain % n_conn_pair
       Bm = domain % conn_pair_bm(p); Bs = domain % conn_pair_bs(p)
+      if (.not. mr_block_active(Bm)) cycle   ! multirate stage: the receiving block has no cell of the stage's level
       call field_block_index_params(Bm, boff_m, pi_m, pj_m)
       call field_block_index_params(Bs, boff_s, pi_s, pj_s)
       call Ghost_Connection_pair ( P_flat, ncw, boff_m, pi_m, pj_m, boff_s, pi_s, pj_s, &

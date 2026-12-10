@@ -26,6 +26,7 @@ contains
     use MOSE_Types_m
     use MOSE_Mod_MPI, only: is_local_block
     use MOSE_Global_m, only: gc, VISC
+    use MOSE_Lib_Multirate_Base, only: mr_stage_on, mr_block_active, mr_nbox, mr_get_box
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -36,11 +37,32 @@ contains
     ! halo-refreshed GHOST shell needs the rrt pass. Ignored on the host path (full
     ! refresh recomputes identical values — correct, just no saving).
     logical, intent(in), optional :: shell_only
-    integer :: b
+    integer :: b, ib, lo(3), hi(3)
     logical :: shell_l, guard_once
 
     shell_l = .false.; guard_once = .false.
     if (present(shell_only)) shell_l = shell_only
+
+    ! Multirate stage: the boxes of the stage's level and two cells around them (the stencil of their faces), ghosts
+    ! included -- rho/Rg/T over that range, then rho/Rg/T + the viscosity on its interior part (the values the whole-block
+    ! sweep gives these cells); one guard read for the stage.
+    if ( mr_stage_on() ) then
+      do b = 1, domain % nb
+        if (.not. is_local_block(b)) cycle
+        if (.not. mr_block_active(b)) cycle
+        do ib = 1, mr_nbox(b)
+          call mr_get_box ( b, ib, domain%blk(b)%dim, lo, hi )
+          lo = max( lo - gc, 1 - gc ); hi = min( hi + gc, domain%blk(b)%dim + gc )
+          call Thermo_Cache_rrt_blk ( b, domain%blk(b)%dim, lo(1), hi(1), lo(2), hi(2), lo(3), hi(3), &
+                 domain%blk(b)%rho_c, domain%blk(b)%Rg_c, domain%blk(b)%T_c )
+          if (VISC) &
+          call Thermo_Cache_fused_blk ( b, domain%blk(b)%dim, domain%blk(b)%rho_c, domain%blk(b)%Rg_c, domain%blk(b)%T_c, &
+                 domain%blk(b)%mil_c, max(lo, 1), min(hi, domain%blk(b)%dim) )
+        end do
+      end do
+      if (VISC) call thermo_guard_report ( -1, domain%blk(1)%dim, domain%iter )
+      return
+    end if
 
     ! Per-stage thermo cache on the var-LAST flat SoA w. w is kept
     ! resident + current per substage in Explicit_Step BEFORE this cache call (n=1:
@@ -56,7 +78,7 @@ contains
       if (VISC) then
         if (.not. shell_l) &
         call Thermo_Cache_fused_blk ( b, domain%blk(b)%dim, domain%blk(b)%rho_c,      &
-               domain%blk(b)%Rg_c, domain%blk(b)%T_c, domain%blk(b)%mil_c )
+               domain%blk(b)%Rg_c, domain%blk(b)%T_c, domain%blk(b)%mil_c, (/1,1,1/), domain%blk(b)%dim )
         call thermo_guard_report ( b, domain%blk(b)%dim, domain%iter )
         call Thermo_Cache_rrt_shell_blk ( b, domain%blk(b)%dim, domain%blk(b)%rho_c,  &
                domain%blk(b)%Rg_c, domain%blk(b)%T_c )
@@ -195,10 +217,11 @@ contains
   !> the species row. Bit-exact vs the split kernels: T_c/rho_c are IEEE doubles, so
   !> using the just-computed rho/T locally is bitwise the store+reload the split visc
   !> kernel performs; Wilke/cp receive identical inputs in identical order.
-  subroutine Thermo_Cache_fused_blk ( b, n, rho_c, Rg_c, T_c, mil_c)
+  subroutine Thermo_Cache_fused_blk ( b, n, rho_c, Rg_c, T_c, mil_c, lo, hi )
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, co_mi_lam_Wilke_dev
     use MOSE_Field_m, only: rho_c_f, T_c_f, Rg_c_f, mil_c_f, n_cache_f
     integer,  intent(in) :: b, n(3)
+    integer,  intent(in) :: lo(3), hi(3)   ! the interior cells swept (the whole block, or a multirate box)
     real(R8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(inout) :: rho_c, Rg_c, T_c
     real(R8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(inout) :: mil_c
     integer  :: i, j, k, s, c0, boff, pi, pj, T_i, Tint(2)
@@ -208,17 +231,18 @@ contains
     ! launch parameters for free.
     integer :: ib
     logical :: guard_
-    integer :: nb1_, nb2_, nb3_
+    integer :: nb1_, nb2_, nb3_, lo1_, hi1_, lo2_, hi2_, lo3_, hi3_
     nb1_ = n(1); nb2_ = n(2); nb3_ = n(3)
+    lo1_ = lo(1); hi1_ = hi(1); lo2_ = lo(2); hi2_ = hi(2); lo3_ = lo(3); hi3_ = hi(3)
     call field_block_index_params(b, boff, pi, pj)
 
     !$acc data copy(rho_c, Rg_c, T_c, mil_c)
     guard_ = thermo_guard_on
     !$acc parallel loop collapse(3) gang vector present(P_flat, rho_c, Rg_c, T_c, mil_c, rho_c_f, T_c_f, Rg_c_f, mil_c_f) &
     !$acc&  private(rl, rho, Rg, T, T_i, Tdiff, Tint, mil, c0, s, ib)
-    do k = 1, n(3)
-    do j = 1, n(2)
-    do i = 1, n(1)
+    do k = lo3_, hi3_
+    do j = lo2_, hi2_
+    do i = lo1_, hi1_
       c0 = boff + (i+gc-1) + (j+gc-1)*pi + (k+gc-1)*pi*pj + 1
       do s = 1, nsc
         rl(s) = P_flat(c0,s)

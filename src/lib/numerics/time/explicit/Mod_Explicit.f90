@@ -76,6 +76,8 @@ contains
                             field_update_PO_flat_host, unpack_flat_to_PO, &
                             field_add_R_to_R_flat
     use MOSE_Mod_BC_Q2D, only: q2d_time, q2d_time_set
+    use MOSE_Lib_Multirate_Base, only: obj_mr
+    use MOSE_Mod_Multirate, only: MR_Macro_Step
 
     implicit none
     integer, intent(in)                   :: MGL
@@ -113,6 +115,11 @@ contains
     endif
      
 
+    if ( obj_mr%drive ) then
+    ! multirate = t: the levels over the macro step (Mod_Multirate) in place of the RK stages below; the partition and each
+    ! cell's sub-step were set by Compute_dt and Set_Global_dt
+    call MR_Macro_Step ( domain(level), config, External_Function, time_old )
+    else
     !$omp parallel
     strang: do i_strang = 1, N_strang ! Strang splitting: L = L_rk(dt/2) * L_chem(dt) * L_rk(dt/2)
 
@@ -243,6 +250,7 @@ contains
 
     enddo strang
     !$omp end parallel
+    end if
     ! OVERHEAD FIX: host P is read ONLY by Compute_Residual (periodic) and I/O writes, so
     ! gate the whole-field D2H+transpose to those iters (was unconditional, ~40% of loop).
     ! residuotot-based termination only fires on a residual iter (residuotot fresh) -> covered.
