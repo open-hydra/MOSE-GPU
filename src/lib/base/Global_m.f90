@@ -28,6 +28,10 @@ module MOSE_Global_m
   !> compressible P = tau_ij du_i/dx_j (SST-2003e, the dilatation terms of OpenFOAM kOmegaSST). Same device pattern.
   logical :: sst_comp_c(1) = .false.
   !$acc declare create(sst_comp_c)
+  !> SST dilatation dissipation ([MOSE-RANS] sst-dilatation-dissipation, MOSE_open 9c25457): 0 none (default), 1 wilcox,
+  !> 2 zeman. Same device pattern; the kernels with it are the twins of Mod_SST (SST_DD_Blk, SST_DD_List, SST_RC_Blk).
+  integer :: sst_dd_c(1) = 0
+  !$acc declare create(sst_dd_c)
   logical :: CHIMERA = .false., WALL = .false.
   logical :: soot = .false.
   logical :: ROTATING_FRAME = .false.

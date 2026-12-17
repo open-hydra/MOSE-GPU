@@ -85,7 +85,7 @@ module MOSE_Types_m
     ! for the post-metrics checks that need the original record semantics.
     integer            :: open_type = 0                        ! original MOSE_open id (0 = legacy dialect)
     logical            :: alpha_from_normal = .false.          ! the 'normal' token, per component (MOSE_open parse_dir_tok):
-    logical            :: beta_from_normal  = .false.          ! resolved from the face normal after the metrics (Resolve_Open_BC_Direction)
+    logical            :: beta_from_normal  = .false.          ! alpha/beta then hold DIR_NORMAL, read by the closures at every call
   end type MOSE_bc_type
 
 
@@ -122,6 +122,9 @@ module MOSE_Types_m
     real(R8), dimension(:,:), allocatable            :: bc_rans  ! (nrans, nbound) inflow RANS variables
     real(R8), dimension(:,:), allocatable            :: bc_tvec  ! (3,     nbound) unit tangential face vector
     real(R8), dimension(:),   allocatable            :: bc_tw    ! prescribed wall temperature [K] (type-6 faces)
+    real(R8), dimension(:),   allocatable            :: bc_sx    ! walls and 400 faces: s = l0/l1 of MOSE_open Extrapolation_Ratio
+    real(R8), dimension(:),   allocatable            :: bc_yn    ! walls and 400 faces: wall distance of the boundary cell
+    real(R8), dimension(:),   allocatable            :: bc_wq    ! walls 301 (type 5): M(Dir,:) . n of the boundary cell (bc_tw = q_w)
     ! Flat mirror of bc(:)%Pg (donor ghost stencil
     ! for type-1 connection faces). Dynamic — refreshed each step in BC_Fluxes
     ! from the host ghost-fill, since it carries the donor block's solution.
@@ -185,6 +188,7 @@ module MOSE_Types_m
     integer         :: rampa_iter       ! Numero di iterazioni per rampa di vnn
     logical         :: time_accurate    ! Flag per integrazione time-accurate
     logical         :: dt_additive = .false. ! dt-rule = additive: the time step of MOSE_open main (rates added, SST stiffness)
+    logical         :: dt_auto = .false.     ! dt-rule = auto: additive where the GPU has the whole rule, min elsewhere (Compute_dt)
     logical         :: time_clip = .false. ! Clip the last dt so the run lands exactly on time-threshold
     logical         :: dump_clip = .false. ! dump-clip: clip dt so the run lands exactly on every time-based output instant (A5, 16/09)
     real(R8)        :: dump_dt   = huge(1.0_R8) ! sol-dtime copied at setup (the output period used by dump-clip)
@@ -277,15 +281,17 @@ module MOSE_Types_m
       self%time_accurate = .false.
       call fini%get(section_name=trim(codename)//'-parameters', option_name='time-accurate', val=self%time_accurate, error=error)
 
-      ! dt-rule: min (default, the previous rule: the smallest of the CFL and VNN limits of the directions) or additive
-      ! (MOSE_open main Mod_dt: the rates of the directions and of convection and diffusion add up, and with explicit SST
-      ! sources the bound of their stiffness enters the step)
+      ! dt-rule: min (default, the previous rule: the smallest of the CFL and VNN limits of the directions), additive
+      ! (MOSE_open main Mod_dt, 667fc3c: the rates of the directions and of convection and diffusion add up, and with explicit
+      ! SST sources the bound of their stiffness enters the step) or auto, the default of the MOSE_open dialect (IO_Ini_Open):
+      ! additive where the GPU has the whole rule of MOSE_open 1.0.0, min with a note where it does not (Compute_dt)
       dt_rule_ = 'min'
       call fini%get(section_name=trim(codename)//'-parameters', option_name='dt-rule', val=dt_rule_, error=error)
       select case (trim(dt_rule_))
       case ('min');      self%dt_additive = .false.
       case ('additive'); self%dt_additive = .true.
-      case default;      error stop ( '  ['//trim(codename)//'-parameters] dt-rule: min or additive' )
+      case ('auto');     self%dt_additive = .true.; self%dt_auto = .true.
+      case default;      error stop ( '  ['//trim(codename)//'-parameters] dt-rule: min, additive or auto' )
       end select
 
       ! time-clip: land exactly on time-threshold (last dt clipped). Default off so that

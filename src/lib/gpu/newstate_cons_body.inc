@@ -78,9 +78,15 @@
         if (p_l(s) < 1d-20) p_l(s) = 1d-20
       end do
       if (RANS) then   ! the floors of SST_/Wilcox2006_/Spalart_Enforce_Realizability on the nrans turbulence variables
+        neg_ = .false.   ! MOSE_open Count_Negative_Turbulence, before the floor
         do s = nt, nt + nrans - 1
+          if (p_l(s) < 0d0) neg_ = .true.
           if (p_l(s) < 1d-10) p_l(s) = 1d-10
         end do
+        if (neg_) then
+          !$acc atomic update
+          nneg_turb_c(1) = nneg_turb_c(1) + 1_8
+        end if
       end if
 
       ! scatter the updated primitive state back var-last

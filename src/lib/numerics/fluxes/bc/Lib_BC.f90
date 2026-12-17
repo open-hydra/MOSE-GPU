@@ -143,8 +143,8 @@ contains
     
     Gradient = matmul ( Gradient, M )
 
-    ! Stress vector
-    Stress = Stress_Vector ( Gradient(nu:nw,:), Normal, mil, 0d0, Prim(nt:) )
+    ! Stress vector, with the turbulence variables of the wall (MOSE_open 5092eb2: no k)
+    Stress = Stress_Vector ( Gradient(nu:nw,:), Normal, mil, 0d0, Prim_Wall(nt:) )
 
     ! Fluxes
     Flux = 0.0d0
@@ -234,8 +234,8 @@ contains
     ! Transformation
     Gradient = matmul ( Gradient, M )
 
-    ! Stress vector
-    Stress = Stress_Vector ( Gradient(nu:nw,:), Normal, mil, 0d0, Prim(nt:) )
+    ! Stress vector, with the turbulence variables of the wall (MOSE_open 5092eb2: no k)
+    Stress = Stress_Vector ( Gradient(nu:nw,:), Normal, mil, 0d0, Prim_Wall(nt:) )
 
     ! Fluxes
     Flux = 0.0d0 
@@ -880,7 +880,11 @@ contains
   !>     SST_ / Wilcox2006_RANS_Diffusive_Flux. Adiabatic -> Twall=T -> rho_wall=rho. The matching omega-wall
   !>     GHOST is set in Extrapolate_Wall_blk.
   !> Updates r(nu:nw) (+ r(nt:nprim) for SST). Write target mirrors BC_Symmetry_Visc.
-  subroutine BC_Wall_Heat_dev ( PWARG, r, Mrec, ynrec, n1, n2, n3, Im, Jm, Km, Fm, normal, area )
+  !> The heat flux q_w of the wall (MOSE_open 0a40033, positive into the fluid on every face): the energy flux of the face
+  !> Area q_w modfm2 (k grad T . n along the solver normal), and the wall state of MOSE_open Wall_State_Heat, T_wall =
+  !> T - dT with dT = -q_w / (2 k M(Dir,:) . n) and rho_wall = p / (R T_wall), in the k-omega wall gradient and flux. With
+  !> q_w = 0 (the adiabatic wall) the statements of before, to the bit.
+  subroutine BC_Wall_Heat_dev ( PWARG, r, Mrec, ynrec, n1, n2, n3, Im, Jm, Km, Fm, normal, area, qwall )
     !$acc routine seq
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, co_k_mi_lam_Wilke_dev
     use MOSE_Mod_Fluid,                only: Stress_Vector_2eq, Stress_Vector_Std
@@ -900,9 +904,10 @@ contains
     real(R8), intent(inout) :: r(nprim, 1-gc:n1+gc, 1-gc:n2+gc, 1-gc:n3+gc)
     real(R8), intent(in)    :: Mrec(3,3)   !< 5r-b: m_f at this record's cell
     real(R8), intent(in)    :: ynrec       !< 5r-b: yn at the same cell
+    real(R8), intent(in)    :: qwall       !< the heat flux of the wall 301 [W/m2], positive into the fluid
     ! Local
     integer  :: dir, modfm, modfm2, modfm3, s, ii, kk, rr, Tint(2)
-    real(R8) :: M(3,3), Grad(3,3), G2(3,3), rho, Rgas, mil, kl, T, Tdiff
+    real(R8) :: M(3,3), Grad(3,3), G2(3,3), rho, Rgas, mil, kl, T, Tdiff, rho_wall, Twall, dTw
     real(R8) :: Vel1(3), Stress(3), Prim_b(NPRIM_DEV)
     real(R8) :: rkw_w(2), GradR(2,3), GradR2(2,3), Flux_r(2), dist_w   ! k-omega (SST, Wilcox2006: nRANS=2)
 
@@ -936,18 +941,16 @@ contains
       end do
     end do
 
-    ! Adiabatic laminar wall: mie = 0 (no eddy viscosity at the wall).
-    if (stress_dev == 2) then
-      Stress = Stress_Vector_2eq ( G2, normal, mil, 0d0, Prim_b(nt:nprim) )
-    else
-      Stress = Stress_Vector_Std ( G2, normal, mil, 0d0, Prim_b(nt:nprim) )
-    end if
+    ! Adiabatic laminar wall: mie = 0 (no eddy viscosity at the wall). The turbulence variables of the wall (MOSE_open
+    ! 5092eb2): rho k_w = 0, so the -2/3 rho k of k-energy-coupling (stress_dev = 2) has no part in the wall stress
+    Stress = Stress_Vector_Std ( G2, normal, mil, 0d0, Prim_b(nt:nprim) )
 
-    ! Residual update (viscous momentum only; energy flux = Area*Heat_Flux = 0,
-    ! and the no-slip wall carries no viscous-work term).
+    ! Residual update: the viscous momentum, and the energy flux of the wall, Area q_w modfm2 (MOSE_open 0a40033: q_w into
+    ! the fluid on every face; the no-slip wall carries no viscous-work term)
     WRCELL(nu,Im,Jm,Km) = WRCELL(nu,Im,Jm,Km) - modfm2 * area * Stress(1)
     WRCELL(nv,Im,Jm,Km) = WRCELL(nv,Im,Jm,Km) - modfm2 * area * Stress(2)
     WRCELL(nw,Im,Jm,Km) = WRCELL(nw,Im,Jm,Km) - modfm2 * area * Stress(3)
+    if ( qwall /= 0d0 ) WRCELL(np,Im,Jm,Km) = WRCELL(np,Im,Jm,Km) - modfm2 * ( area * qwall * modfm2 )
 
     ! --- k-omega (SST, Wilcox2006) wall: k/omega diffusive flux (host BC_Wall_Heat `if (RANS)` branch) ---
     ! k-omega (nRANS=2). Adiabatic no-slip wall -> Twall=T -> rho_wall=rho, so the
@@ -965,19 +968,30 @@ contains
       dist_w   = ynrec
       rkw_w(1) = 0d0                            ! SST_ / Wilcox2006_Set_Wall_Values: k_wall = 0
       rkw_w(2) = omega_wall_c(1) * mil / (dist_w*dist_w)    !   omega_wall (rkw = [rho*k, rho*w])
-      ! Wall-normal RANS gradient (host: (Prim_b(nt:)/rho - rkw_w/rho_wall)*modfm3, rho_wall=rho);
-      ! tangential columns 0, so matmul(.,M) keeps only the `dir` column.
+      ! Wall-normal RANS gradient (host: (Prim_b(nt:)/rho - rkw_w/rho_wall)*modfm3); adiabatic, rho_wall = rho, the
+      ! statements of before; with q_w the wall state of MOSE_open Wall_State_Heat.
+      ! Tangential columns 0, so matmul(.,M) keeps only the `dir` column.
+      rho_wall = rho
+      if ( qwall /= 0d0 ) then
+        dTw      = - qwall / ( 2d0 * kl * ( M(dir,1)*normal(1) + M(dir,2)*normal(2) + M(dir,3)*normal(3) ) )
+        Twall    = T - dTw
+        rho_wall = Prim_b(np) / ( Rgas * Twall )
+      end if
       do rr = 1, 2
         GradR(rr,1) = 0d0; GradR(rr,2) = 0d0; GradR(rr,3) = 0d0
-        GradR(rr,dir) = (Prim_b(nt-1+rr) - rkw_w(rr)) / rho * modfm3
+        if ( qwall /= 0d0 ) then
+          GradR(rr,dir) = ( Prim_b(nt-1+rr) / rho - rkw_w(rr) / rho_wall ) * modfm3
+        else
+          GradR(rr,dir) = (Prim_b(nt-1+rr) - rkw_w(rr)) / rho * modfm3
+        end if
         do kk = 1, 3
           GradR2(rr,kk) = GradR(rr,dir) * M(dir,kk)
         end do
       end do
       if (eddy_dev == 3) then   ! Wilcox2006 (at k_wall = 0 both models give mu_l grad . n)
-        call Wilcox2006_RANS_Diffusive_Flux ( Flux_r, rkw_w, mil, G2, GradR2, rho, area, normal, 1d-20 )
+        call Wilcox2006_RANS_Diffusive_Flux ( Flux_r, rkw_w, mil, G2, GradR2, rho_wall, area, normal, 1d-20 )
       else
-        call SST_RANS_Diffusive_Flux ( Flux_r, rkw_w, mil, G2, GradR2, rho, area, normal, 1d-20 )
+        call SST_RANS_Diffusive_Flux ( Flux_r, rkw_w, mil, G2, GradR2, rho_wall, area, normal, 1d-20 )
       end if
       WRCELL(nt,  Im,Jm,Km) = WRCELL(nt,  Im,Jm,Km) - modfm2 * Flux_r(1)
       WRCELL(nt+1,Im,Jm,Km) = WRCELL(nt+1,Im,Jm,Km) - modfm2 * Flux_r(2)
@@ -1062,12 +1076,9 @@ contains
       end do
     end do
 
-    ! Laminar wall: mie = 0 (no eddy viscosity at the wall); mil at the WALL state.
-    if (stress_dev == 2) then
-      Stress = Stress_Vector_2eq ( G2, normal, mil, 0d0, Prim_b(nt:nprim) )
-    else
-      Stress = Stress_Vector_Std ( G2, normal, mil, 0d0, Prim_b(nt:nprim) )
-    end if
+    ! Laminar wall: mie = 0 (no eddy viscosity at the wall); mil at the WALL state. The turbulence variables of the wall
+    ! (MOSE_open 5092eb2): rho k_w = 0, so the -2/3 rho k of k-energy-coupling (stress_dev = 2) has no part in the stress
+    Stress = Stress_Vector_Std ( G2, normal, mil, 0d0, Prim_b(nt:nprim) )
 
     ! Wall-normal temperature gradient row (host Gradient(np,Dir) = (T - T_wall)*modfm3;
     ! tangential columns 0 -> after matmul only the `dir` row of M survives).
@@ -1167,6 +1178,42 @@ contains
   end subroutine BC_Extrapolation
 
 
+  !> MOSE_open 1.0.0 BC_Open_Turbulent_Stress (5092eb2), the -2/3 rho k part of it (k-energy-coupling, stress_dev = 2):
+  !> an open face (400-408, 410, 420, 501) carries no diffusive flux, but where the momentum and energy equations hold
+  !> -2/3 rho k it acts on them as the pressure does; without it the boundary cell keeps the stress of its inner face only.
+  !> The stress of the boundary cell, with no velocity gradient and no viscosity: -2/3 rho k n.
+  subroutine BC_Open_Turbulent_Stress ( PWARG, r, n1, n2, n3, Im, Jm, Km, Fm, normal, area )
+    !$acc routine seq
+    implicit none
+    integer,  intent(in)    :: n1, n2, n3, Im, Jm, Km, Fm
+    real(R8), intent(in)    :: normal(3), area
+    integer,  intent(in)    :: ncw, nrw, boff, pi, pj, wroff
+    integer,  intent(in)    :: nur
+    real(R8), intent(in)    :: ur(nur)   ! Ur of the cells (prec; 1 element otherwise): not read
+    real(R8), intent(in)    :: w(ncw, nprim)
+    real(R8), intent(inout) :: wr(nrw, nprim)   ! Res var-last: coalesced residual WRITE target
+    real(R8), intent(inout) :: r(nprim, 1-gc:n1+gc, 1-gc:n2+gc, 1-gc:n3+gc)
+    ! Local
+    integer  :: FluxSign, s
+    real(R8) :: rk, Stress(3)
+
+    rk = 0d0
+    do s = nt, min(nt, nprim)   ! empty in a build without turbulence variables (nt = nprim + 1, compile-time constants)
+      rk = -2d0/3d0 * PCELL(s, Im, Jm, Km)
+    end do
+    Stress(1) = rk*normal(1)
+    Stress(2) = rk*normal(2)
+    Stress(3) = rk*normal(3)
+    FluxSign = 1 - 2*mod(Fm, 2)
+    WRCELL(nu,Im,Jm,Km) = WRCELL(nu,Im,Jm,Km) - FluxSign * area * Stress(1)
+    WRCELL(nv,Im,Jm,Km) = WRCELL(nv,Im,Jm,Km) - FluxSign * area * Stress(2)
+    WRCELL(nw,Im,Jm,Km) = WRCELL(nw,Im,Jm,Km) - FluxSign * area * Stress(3)
+    WRCELL(np,Im,Jm,Km) = WRCELL(np,Im,Jm,Km) - FluxSign * area * &
+                          ( Stress(1)*PCELL(nu,Im,Jm,Km) + Stress(2)*PCELL(nv,Im,Jm,Km) + Stress(3)*PCELL(nw,Im,Jm,Km) )
+
+  end subroutine BC_Open_Turbulent_Stress
+
+
   !> Device twin of BC_Outflow. Subsonic outflow to p_Amb (isentropic) or pure
   !> extrapolation; fills Flux(1:nprim)+Fmass. Mirror of Lib_BC BC_Outflow.
   subroutine BC_Outflow ( Prim, rho, Rgas, Sound, Un, Gamma, Riem, Normal, Area, &
@@ -1247,7 +1294,77 @@ contains
   end subroutine BC_Outflow
 
 
-  !> Device twin of BC_Supersonic_Inflow (devirt riemann_HLLC + rlimiter_MINMOD).
+  !> Outlet of a 407 face whose cell gas moves in while the ambient does not feed it (p0 <= p_stop): device twin of
+  !> MOSE_open Outlet_Moving_In (Lib_BC_Fluxes_FarField.f90, 2afd891). The face state lies on the invariant Riem = a + g w that
+  !> reaches the face from inside (w along the outward normal, g = (gamma-1)/2) and on the isentrope of the cell: at the face
+  !> pressure p_f, a_f = a (p_f/p)**((gamma-1)/(2 gamma)) and w_f = (Riem - a_f)/g, so w_f >= 0 exactly when p_f <= p_stop.
+  !> The face takes p_f = min(p_back, p_stop): the gas leaves at p_back, and with p_back at or above p_stop the face is at rest
+  !> at p_stop. With Riem <= 0 (reached only with p0 <= 0 or T0 <= 0) or p_back <= 0 there is no flux.
+  subroutine BC_Outlet_Moving_In ( Prim, rho, Rgas, Sound, Gamma, Riem, BC_Sign, Un, Normal, Area, p_back, Flux, Fmass )
+    !$acc routine seq
+    use FLINT_Lib_Thermodynamic, only: f_tabT_expr, h_tab
+
+    implicit none
+    real(R8), intent(in)  :: Prim(NPRIM_DEV), rho, Rgas, Sound, Gamma, Riem, BC_Sign, Un, Normal(3), Area, p_back
+    real(R8), intent(out) :: Flux(NPRIM_DEV), Fmass
+    integer  :: s, T_i, Tint(2)
+    real(R8) :: p_stop, Face_Sound, Face_Un, Face_rho, Face_T, Face_Enthalpy, Face_Prim(NPRIM_DEV), Tdiff, vt2
+
+    do s = 1, nprim
+      Flux(s) = 0d0
+    end do
+    Fmass = 0d0
+    if ( Riem <= 0d0 .or. p_back <= 0d0 ) return
+
+    p_stop = Prim(np) * ( Riem / Sound )**( 2d0 * Gamma / ( Gamma - 1d0 ) )
+    if ( p_back < p_stop ) then
+      Face_Prim(np) = p_back
+      Face_Sound    = Sound * ( p_back / Prim(np) )**( ( Gamma - 1d0 ) / ( 2d0 * Gamma ) )
+    else
+      Face_Prim(np) = p_stop
+      Face_Sound    = Riem                      ! the gas at rest at the face: w_f = 0
+    end if
+    Face_Un  = BC_Sign * ( Riem - Face_Sound ) / ( 0.5d0 * ( Gamma - 1d0 ) )
+    Face_rho = Gamma * Face_Prim(np) / Face_Sound**2
+    do s = 1, nsc
+      Face_Prim(s) = Prim(s) / rho * Face_rho                               ! mass fractions of the cell
+    end do
+    Face_Prim(nu) = Prim(nu) - Un*Normal(1) + Face_Un*Normal(1)             ! tangential velocity of the cell
+    Face_Prim(nv) = Prim(nv) - Un*Normal(2) + Face_Un*Normal(2)
+    Face_Prim(nw) = Prim(nw) - Un*Normal(3) + Face_Un*Normal(3)
+    if (nprim > np) then
+      do s = np+1, nprim
+        Face_Prim(s) = Prim(s) / rho * Face_rho
+      end do
+    end if
+
+    Face_T = Face_Prim(np) / ( Rgas * Face_rho )
+    T_i = idint(Face_T); Tdiff = Face_T - T_i; Tint(1) = T_i; Tint(2) = T_i + 1
+    Face_Enthalpy = 0d0
+    do s = 1, nsc
+      Face_Enthalpy = Face_Enthalpy + Face_Prim(s)/Face_rho * f_tabT_expr( s, h_tab, Tint, Tdiff )
+      Flux(s)       = Face_Prim(s) * Area * Face_Un
+    end do
+    Fmass = Face_rho * Area * Face_Un
+    Flux(nu) = Face_Prim(nu)*Fmass + Face_Prim(np)*Area*Normal(1)
+    Flux(nv) = Face_Prim(nv)*Fmass + Face_Prim(np)*Area*Normal(2)
+    Flux(nw) = Face_Prim(nw)*Fmass + Face_Prim(np)*Area*Normal(3)
+    vt2      = Face_Prim(nu)**2 + Face_Prim(nv)**2 + Face_Prim(nw)**2
+    Flux(np) = Fmass * (0.5d0*vt2 + Face_Enthalpy)
+    if (nprim > np) then
+      do s = np+1, nprim
+        Flux(s) = Face_Prim(s)/Face_rho * Fmass
+      end do
+    end if
+
+  end subroutine BC_Outlet_Moving_In
+
+
+  !> Device twin of BC_Supersonic_Inflow (devirt riemann_HLLC + rlimiter_MINMOD). The velocity of the imposed state is
+  !> M a d (MOSE_open Supersonic_Inflow after 80df4ec): with alpha and beta both the token 'normal' (DIR_NORMAL) d is
+  !> n = -modfm2 Normal, the unit normal of the face into the domain; otherwise d = (cos a cos b, sin a cos b, sin b), an
+  !> angle given as 'normal' being that of n: alpha its azimuth, (cos, sin) = (n_x, n_y)/|(n_x, n_y)| (1, 0 when n is
+  !> along z), beta its elevation, (cos, sin) = (|(n_x, n_y)|, n_z)/|n|. Explicit numbers as before.
   subroutine BC_Supersonic_Inflow ( Prim2, Int_Prim, modfm, modfm1, modfm2, BC_Mach, BC_p0, BC_T0, &
                                         BC_ci, BC_RANS, BC_rel_fac, BC_alpha, BC_beta, Normal, Area, Flux, Fmass )
     !$acc routine seq
@@ -1266,6 +1383,7 @@ contains
     real(R8) :: Slope, Face_Prim(NPRIM_DEV), Prim_L(NPRIM_DEV), Prim_R(NPRIM_DEV)
     real(R8) :: rho_L, rho_R, Rgas_L, Rgas_R, Sound_L, Sound_R, F_r, F_u, F_v, F_w, F_E
     real(R8) :: su, Sel_L, Sel_R, vmag2, flow_Rgas, flow_Sound, flow_Mach, BC_Mach_local, BC_p0_local
+    real(R8) :: n_in(3), h_xy, n_mod, cos_a, sin_a, cos_b, sin_b
 
     flow_Rgas  = f_Rtot( Prim2(1:nsc) )
     vmag2      = Prim2(nu)**2 + Prim2(nv)**2 + Prim2(nw)**2
@@ -1286,9 +1404,42 @@ contains
       Sup_Prim(s) = Sup_rho * BC_ci(s)
     end do
     Sup_Sound    = f_ss_dev ( Sup_Prim(1:nsc), Sup_Prim(np), Sup_rho, Sup_Rgas )
-    Sup_Prim(nu) = BC_Mach_local * Sup_Sound * cos(BC_alpha) * cos(BC_beta)
-    Sup_Prim(nv) = BC_Mach_local * Sup_Sound * sin(BC_alpha) * cos(BC_beta)
-    Sup_Prim(nw) = BC_Mach_local * Sup_Sound * sin(BC_beta)
+    n_in(1) = - modfm2 * Normal(1)
+    n_in(2) = - modfm2 * Normal(2)
+    n_in(3) = - modfm2 * Normal(3)
+    if ( BC_alpha >= DIR_NORMAL_MIN .and. BC_beta >= DIR_NORMAL_MIN ) then
+      Sup_Prim(nu) = BC_Mach_local * Sup_Sound * n_in(1)
+      Sup_Prim(nv) = BC_Mach_local * Sup_Sound * n_in(2)
+      Sup_Prim(nw) = BC_Mach_local * Sup_Sound * n_in(3)
+    else
+      if ( BC_alpha >= DIR_NORMAL_MIN ) then
+        h_xy  = sqrt ( n_in(1)**2 + n_in(2)**2 )
+        cos_a = 1d0
+        sin_a = 0d0
+        if ( h_xy > 0d0 ) then
+          cos_a = n_in(1) / h_xy
+          sin_a = n_in(2) / h_xy
+        end if
+      else
+        cos_a = cos ( BC_alpha )
+        sin_a = sin ( BC_alpha )
+      end if
+      if ( BC_beta >= DIR_NORMAL_MIN ) then
+        n_mod = sqrt ( n_in(1)**2 + n_in(2)**2 + n_in(3)**2 )
+        cos_b = 1d0
+        sin_b = 0d0
+        if ( n_mod > 0d0 ) then
+          cos_b = sqrt ( n_in(1)**2 + n_in(2)**2 ) / n_mod
+          sin_b = n_in(3) / n_mod
+        end if
+      else
+        cos_b = cos ( BC_beta )
+        sin_b = sin ( BC_beta )
+      end if
+      Sup_Prim(nu) = BC_Mach_local * Sup_Sound * cos_a * cos_b
+      Sup_Prim(nv) = BC_Mach_local * Sup_Sound * sin_a * cos_b
+      Sup_Prim(nw) = BC_Mach_local * Sup_Sound * sin_b
+    end if
     if (RANS) then
       do s = 1, nrans
         Sup_Prim(nt-1+s) = Sup_rho * BC_RANS(s)
@@ -1336,9 +1487,18 @@ contains
 
   !> Device twin of BC_Subsonic_Inflow. error=1 signals the caller to fall back
   !> to a reflective wall (symmetry) for this face/iteration.
+  !> Stagnation closure (BC_Mach >= 0: 401, 402, 407, legacy type 4), as MOSE_open Stagn_Inflow after 785ad57, 2afd891,
+  !> e9fac9d, 728e1fc (7/10/2026) and a176157 (20/10/2026): the gas enters (enters = .true.) when p0 is above
+  !> p_stop = p (Riem/a)**(2 gamma/(gamma-1)), the pressure that the gas of the cell reaches when the outgoing wave brings it
+  !> to rest: with Riem > 0 that is YC < 0; with Riem <= 0 p_stop = 0 and a reservoir with p0 > 0 and T0 > 0 drives gas in.
+  !> Otherwise Flux = 0 and the caller applies its own branch (slip wall for 401/402, outlet for 407). The face takes the
+  !> smaller root of the quadratic, the inflow, with p0 as given (no relaxation: with YC < 0 the discriminant is at least
+  !> YB**2); it is choked at normal Mach 1 when that root is supersonic across (w + a3 <= 0) or when no inflow root exists
+  !> (Riem <= 0 with D Riem**2 > (g a0)**2). The mass-flux closures (BC_Mach < 0: 403, 404, the manifold 1001) enter; the
+  !> open inlets 403, 404, 408 close first in BC_Inflow_Outflow when the gas of the cell is at rest or moves out.
   subroutine BC_Subsonic_Inflow ( Prim, Un, Sound, Gamma, Riem, BC_alpha, BC_beta, BC_Mach, &
                                       BC_ci, BC_RANS, BC_T0, BC_p0, BC_rel_fac, BC_Sign, t_Vec, &
-                                      Normal, Area, Flux, Fmass, error )
+                                      Normal, Area, Flux, Fmass, error, enters )
     !$acc routine seq
     use FLINT_Lib_Thermodynamic, only: f_tabT_expr, h_tab, cp_tab, Ri_tab
 
@@ -1348,15 +1508,19 @@ contains
     real(R8), intent(in)  :: t_Vec(3), Normal(3), Area
     real(R8), intent(out) :: Flux(NPRIM_DEV), Fmass
     integer,  intent(out) :: error
+    logical,  intent(out) :: enters
     integer  :: s, T_i, Tint(2)
-    integer  :: iter_discr
     real(R8) :: Tdiff
-    real(R8) :: b_Vec(3), b_Mod, alpha, beta, XA, XB, XC, XD, XE, XF, check, E1, E2
-    real(R8) :: Face_Rgas, Sound0, Coef_D, Coef_C, YA, YB, YC, Discr, Un_Sign, Un3, Sound3
-    real(R8) :: p3, Ut3, Ub3, mdot, Rgas3, cp3, T3, rho3, BC_p0_try
+    real(R8) :: b_Vec(3), b_Mod, XA, XB, XC, XD, XE, XF, check, E1, E2
+    real(R8) :: d(3), h_xy, n_mod, dc, ds, dmax
+    integer  :: k, i1, i2
+    real(R8) :: Face_Rgas, Sound0, Coef_D, Coef_C, YA, YB, YC, Discr, Un3, Sound3
+    real(R8) :: p3, Ut3, Ub3, mdot, Rgas3, cp3, T3, rho3
+    logical  :: choked
     real(R8) :: Face_T, Face_Sound, Face_Prim(NPRIM_DEV), Face_rho, Face_Enthalpy, Face_Un, vt2
 
-    error = 0
+    error  = 0
+    enters = .true.
 
     ! b = n x t  (then normalised)
     b_Vec(1) = Normal(2)*t_Vec(3) - Normal(3)*t_Vec(2)
@@ -1365,63 +1529,98 @@ contains
     b_Mod    = sqrt( b_Vec(1)**2 + b_Vec(2)**2 + b_Vec(3)**2 )
     b_Vec(1) = b_Vec(1)/b_Mod; b_Vec(2) = b_Vec(2)/b_Mod; b_Vec(3) = b_Vec(3)/b_Mod
 
-    if ( (BC_alpha == 0d0) .and. (BC_beta == 0d0) ) then
-      alpha = atan ( Normal(2)/(Normal(1) + 1d-20) )
-      beta  = atan ( Normal(3)/(Normal(1) + 1d-20) )
+    ! Direction d of the entering gas, MOSE_open Inflow_Direction (fc8beac, b8aef2f): d = (1, tan alpha, tan beta) for
+    ! explicit angles (v = u tan alpha, w = u tan beta); both 'normal' (DIR_NORMAL), d = n; alpha alone 'normal', its
+    ! azimuth (c, s) = (n_x, n_y)/|(n_x, n_y)| (1, 0 along z), d = (c, s, c tan beta); beta alone, its elevation
+    ! (C, S) = (|(n_x, n_y)|, n_z)/|n|, d = (C cos alpha, C sin alpha, S). Built from the components: on a face with
+    ! n_x = 0 the ratio of n_y to n_z is kept (the rule of before took atan(n_y/n_x) and atan(n_z/n_x)).
+    h_xy = sqrt ( Normal(1)**2 + Normal(2)**2 )
+    if ( BC_alpha >= DIR_NORMAL_MIN .and. BC_beta >= DIR_NORMAL_MIN ) then
+      d(1) = Normal(1); d(2) = Normal(2); d(3) = Normal(3)
+    else if ( BC_alpha >= DIR_NORMAL_MIN ) then
+      dc = 1d0
+      ds = 0d0
+      if ( h_xy > 0d0 ) then
+        dc = Normal(1) / h_xy
+        ds = Normal(2) / h_xy
+      end if
+      d(1) = dc; d(2) = ds; d(3) = dc * tan ( BC_beta )
+    else if ( BC_beta >= DIR_NORMAL_MIN ) then
+      n_mod = sqrt ( Normal(1)**2 + Normal(2)**2 + Normal(3)**2 )
+      dc = h_xy / n_mod
+      ds = Normal(3) / n_mod
+      d(1) = dc * cos ( BC_alpha ); d(2) = dc * sin ( BC_alpha ); d(3) = ds
     else
-      alpha = BC_alpha; beta = BC_beta
+      d(1) = 1d0; d(2) = tan ( BC_alpha ); d(3) = tan ( BC_beta )
+    end if
+    ! Tangential components per unit normal component, MOSE_open Inflow_Tangential: two rows of
+    ! (Normal + E1 t + E2 b) x d = 0, those of the largest component d_k (the first, as maxloc); k = 1 with
+    ! d = (1, tan alpha, tan beta) gives the rows of before. A d parallel to the face (within 1e-8 rad): along the normal.
+    k = 1
+    dmax = abs ( d(1) )
+    if ( abs ( d(2) ) > dmax ) then
+      k = 2
+      dmax = abs ( d(2) )
+    end if
+    if ( abs ( d(3) ) > dmax ) k = 3
+    i1 = mod ( k, 3 ) + 1
+    i2 = mod ( k + 1, 3 ) + 1
+    if ( abs ( d(1)*Normal(1) + d(2)*Normal(2) + d(3)*Normal(3) ) <= &
+         1d-8 * sqrt ( d(1)**2 + d(2)**2 + d(3)**2 ) * sqrt ( Normal(1)**2 + Normal(2)**2 + Normal(3)**2 ) ) then
+      E1 = 0d0
+      E2 = 0d0
+    else
+      XA = Normal(i1) * d(k) - Normal(k) * d(i1)
+      XB =  t_Vec(i1) * d(k) -  t_Vec(k) * d(i1)
+      XC =  b_Vec(i1) * d(k) -  b_Vec(k) * d(i1)
+      XD = Normal(i2) * d(k) - Normal(k) * d(i2)
+      XE =  t_Vec(i2) * d(k) -  t_Vec(k) * d(i2)
+      XF =  b_Vec(i2) * d(k) -  b_Vec(k) * d(i2)
+      check = (XC*XE - XF*XB)
+      E1 = (XF*XA - XC*XD) / check
+      E2 = (XD*XB - XE*XA) / check
     end if
 
-    XA = Normal(2) - Normal(1)*tan(alpha)
-    XB =  t_Vec(2) -  t_Vec(1)*tan(alpha)
-    XC =  b_Vec(2) -  b_Vec(1)*tan(alpha)
-    XD = Normal(3) - Normal(1)*tan(beta)
-    XE =  t_Vec(3) -  t_Vec(1)*tan(beta)
-    XF =  b_Vec(3) -  b_Vec(1)*tan(beta)
-    check = (XC*XE - XF*XB)
-    E1 = (XF*XA - XC*XD) / check
-    E2 = (XD*XB - XE*XA) / check
-
     if ( BC_Mach >= 0d0 ) then
-      Discr     = -1d0
-      BC_p0_try = BC_p0
-      iter_discr = 0
-      do while (Discr < 0d0)
-        iter_discr = iter_discr + 1
-        Face_Rgas = 0d0
-        do s = 1, nsc
-          Face_Rgas = Face_Rgas + BC_ci(s)*Ri_tab(s)
-        end do
-        Sound0 = sqrt ( Gamma*Face_Rgas*BC_T0 )
-        Coef_D = (1d0 + E1**2 + E2**2) * (Gamma - 1d0)/2d0
-        Coef_C = (BC_p0_try/Prim(np))**((Gamma-1d0)/Gamma)
-        Coef_C = Coef_C * ((Sound/Sound0)**2)
-        YA = ((Gamma-1d0)/2d0)**2 + Coef_C*Coef_D
-        YB = BC_Sign*Riem*((Gamma-1d0)/2d0)
-        YC = Riem**2 - Coef_C*Sound0**2
-        Discr = YB**2 - YA*YC
-        if ( (Discr < 0d0) .and. (abs(Discr) < 1d-2) ) Discr = 0d0
-        if ( (Discr < 0d0) .and. (abs(Discr) > 1d-2) ) then
-          ! The imposed (p0, T0) cannot drive inflow against this cell pressure. As MOSE_open
-          ! (Lib_BC_Fluxes_Inflow.f90:505-524): relax p0 towards the cell pressure, at most 1000 times, then take
-          ! Discr = 0. With rel_fac = 1 the relaxation changes nothing and MOSE_open's 1000 tries end on the state of
-          ! the first pass: taken at once (before, the face was closed: a symmetry for this step; A4 of 2026-10-16).
-          if ( BC_rel_fac == 1d0 ) then
-            Discr = 0d0
-            exit
-          end if
-          BC_p0_try = BC_rel_fac*BC_p0_try + (1d0-BC_rel_fac)*Prim(np)
-        end if
-        if ( iter_discr > 1000 ) then
-          Discr = 0d0
-          exit
-        end if
+      ! Does the reservoir drive gas in? With Riem > 0, when YC < 0 (p0 > p_stop); with Riem <= 0, p_stop = 0, when the
+      ! reservoir has a pressure and a speed of sound (p0 > 0, a0 > 0). As MOSE_open Stagn_Inflow (2afd891, a176157)
+      Face_Rgas = 0d0
+      do s = 1, nsc
+        Face_Rgas = Face_Rgas + BC_ci(s)*Ri_tab(s)
       end do
-
-      Un_Sign = sign ( 1d0, Un )
-      Un3     = (YB + Un_Sign*sqrt(Discr)) / YA
-      Sound3  = sqrt ( Sound0**2 - Coef_D*Un3**2 )
-      p3      = BC_p0_try * (Sound3/Sound0)**(2d0*Gamma/(Gamma-1d0))
+      Sound0 = sqrt ( Gamma*Face_Rgas*BC_T0 )
+      Coef_C = (BC_p0/Prim(np))**((Gamma-1d0)/Gamma)
+      Coef_C = Coef_C * ((Sound/Sound0)**2)
+      YC = Riem**2 - Coef_C*Sound0**2
+      enters = ( Riem > 0d0 .and. YC < 0d0 ) .or. ( Riem <= 0d0 .and. BC_p0 > 0d0 .and. Sound0 > 0d0 )
+      if ( .not. enters ) then
+        do s = 1, nprim
+          Flux(s) = 0d0
+        end do
+        Fmass = 0d0
+        return
+      end if
+      ! p0 as given (e9fac9d): with YC < 0 the discriminant is at least YB**2, and with Riem <= 0 it is positive where the
+      ! two curves meet
+      Coef_D = (1d0 + E1**2 + E2**2) * (Gamma - 1d0)/2d0
+      YA = ((Gamma-1d0)/2d0)**2 + Coef_C*Coef_D
+      YB = BC_Sign*Riem*((Gamma-1d0)/2d0)
+      Discr = YB**2 - YA*YC
+      ! Riem <= 0 and D Riem**2 > (g a0)**2: no inflow state meets the curve of the cell, the face is choked (a176157; the
+      ! test written -Riem sqrt(D) > g a0, as there). Otherwise the smaller root, the inflow (785ad57: the sign of the cell
+      ! velocity would take the spurious outflow root at rest on the faces 2, 4, 6), choked when supersonic across (728e1fc)
+      if ( Riem <= 0d0 .and. - Riem * sqrt ( Coef_D ) > ( Gamma - 1d0 ) / 2d0 * Sound0 ) then
+        choked = .true.
+      else
+        Un3    = ( YB - BC_Sign * sqrt( Discr ) ) / YA
+        Sound3 = sqrt ( max ( 0d0, Sound0**2 - Coef_D * Un3**2 ) )
+        choked = ( BC_Sign * Un3 + Sound3 <= 0d0 )
+      end if
+      if ( choked ) then
+        Sound3 = Sound0 / sqrt ( 1d0 + Coef_D )
+        Un3    = - BC_Sign * Sound3
+      end if
+      p3      = BC_p0 * (Sound3/Sound0)**(2d0*Gamma/(Gamma-1d0))
       Ut3     = Un3*E1
       Ub3     = Un3*E2
       Face_Sound    = Sound3
@@ -1459,7 +1658,12 @@ contains
           T3 = BC_T0
         end if
         rho3      = p3 / (Rgas3*T3)
-        Un3       = mdot / rho3
+        if ( BC_Mach == -2d0 ) then
+          ! MOSE_open 408 (BC_Inlet_un_T): the normal velocity, relaxed towards that of the cell with rel_fac
+          Un3     = BC_rel_fac * mdot + (1d0 - BC_rel_fac) * Un
+        else
+          Un3     = mdot / rho3
+        end if
         Ut3       = Un3*E1
         Ub3       = Un3*E2
         Face_Rgas = Rgas3
@@ -1542,6 +1746,8 @@ contains
     real(R8) :: Bound_Prim(NPRIM_DEV), Int_Prim(NPRIM_DEV), Un, BC_Sign
     real(R8) :: Bound_rho, Bound_Rgas, Bound_Sound, Bound_Gamma, Riem, InOut, Flux(NPRIM_DEV), Fmass
     real(R8) :: T, Tdiff, cp
+    logical  :: enters
+    integer  :: ksel
 
     error  = 0
     dir    = (Fm + 1)/2
@@ -1571,27 +1777,62 @@ contains
     Bound_Gamma = cp / (cp - Bound_Rgas)
 
     Riem  = Bound_Sound + BC_Sign*0.5d0*(Bound_Gamma-1d0)*Un
+    ! The MOSE_open inlets at a prescribed mass flux or velocity (403, 404, 408: BC_Mach < 0 with the inlet marker -3.14)
+    ! close the face when the gas of the cell is at rest or moves out (MOSE_open BC_Inlet_MassFlux_T0, _T, BC_Inlet_un_T:
+    ! error = 1, the caller applies the slip wall). The manifold 1001 and the legacy mass-flux records keep injecting.
+    if ( BC_Mach < 0d0 .and. BC_pAmb == -3.14d0 .and. BC_Sign*Un >= 0d0 ) then
+      error = 1
+      return
+    end if
     InOut = BC_Sign*Un
     if (BC_Mach < 0d0) InOut = -1d0
 
-    if (InOut >= 0d0) then
+    ! One call site per closure (a second inlined copy of BC_Subsonic_Inflow made fort2 of nvhpc 24.11 crash with
+    ! nrans = 1): ksel = 1 subsonic inflow (decided below), 2 outflow, 3 outlet with the gas moving in, 4 supersonic.
+    ! Stagnation inlets (401, 402: marker -3.14) and the ambient 407 (and the legacy type 4 with 0 <= mach < 1): the reservoir
+    ! decides, not the sign of the cell velocity (MOSE_open 2afd891, a176157). When it does not feed the face, a pure inlet is a
+    ! slip wall, a 407 an outlet at p_back: the outlet treatment of 406 with the gas of the cell at rest or moving out,
+    ! Outlet_Moving_In with the gas moving in (the outlet treatment would raise the exit pressure to the critical pressure of the
+    ! cell and let in the gas that the ambient cannot feed). The mass-flux closures (BC_Mach < 0: 403, 404, 1001) enter (403, 404 close first, above, when the cell's gas leaves)
+    ! (InOut = -1) and keep the closure of before.
+    ksel = 0
+    if ( BC_Mach < 1d0 .and. BC_pAmb /= -2.71d0 ) then   ! = stagnation (0 <= mach < 1) or mass flux (mach < 0), not 405
+      ksel = 1
+    else if (InOut >= 0d0) then
       if (BC_pAmb == -3.14d0 .or. BC_pAmb == -2.71d0) then   ! inlet markers of IO_BC_Open (-2.71: 405)
         error = 1
         return
-      else
-        call BC_Outflow ( Bound_Prim, Bound_rho, Bound_Rgas, Bound_Sound, Un, Bound_Gamma, &
-                              Riem, Normal, Area, BC_pAmb, BC_rel_fac, BC_Sign, Flux, Fmass )
       end if
-    else
-      if (BC_Mach > 1d0 .or. BC_pAmb == -2.71d0) then   ! 405: the supersonic closure at any Mach, as MOSE_open
-        call BC_Supersonic_Inflow ( Bound_Prim, Int_Prim, modfm, modfm1, modfm2, BC_Mach, BC_p0, BC_T0, &
-                                        BC_ci, BC_RANS, BC_rel_fac, BC_alpha, BC_beta, Normal, Area, Flux, Fmass )
-      else if (BC_Mach < 1d0) then
-        call BC_Subsonic_Inflow ( Bound_Prim, Un, Bound_Sound, Bound_Gamma, Riem, BC_alpha, BC_beta, BC_Mach, &
-                                      BC_ci, BC_RANS, BC_T0, BC_p0, BC_rel_fac, BC_Sign, t_Vec, Normal, Area, &
-                                      Flux, Fmass, error )
-        if (error == 1) return
+      ksel = 2
+    else if (BC_Mach > 1d0 .or. BC_pAmb == -2.71d0) then   ! 405: the supersonic closure at any Mach, as MOSE_open
+      ksel = 4
+    end if
+
+    if (ksel == 1) then
+      call BC_Subsonic_Inflow ( Bound_Prim, Un, Bound_Sound, Bound_Gamma, Riem, BC_alpha, BC_beta, BC_Mach, &
+                                    BC_ci, BC_RANS, BC_T0, BC_p0, BC_rel_fac, BC_Sign, t_Vec, Normal, Area, &
+                                    Flux, Fmass, error, enters )
+      if (error == 1) return
+      if ( .not. enters ) then
+        if ( BC_pAmb == -3.14d0 ) then   ! inlet marker of IO_BC_Open (401, 402)
+          error = 1
+          return
+        else if ( InOut >= 0d0 ) then
+          ksel = 2
+        else
+          ksel = 3
+        end if
       end if
+    end if
+    if (ksel == 2) then
+      call BC_Outflow ( Bound_Prim, Bound_rho, Bound_Rgas, Bound_Sound, Un, Bound_Gamma, &
+                            Riem, Normal, Area, BC_pAmb, BC_rel_fac, BC_Sign, Flux, Fmass )
+    else if (ksel == 3) then
+      call BC_Outlet_Moving_In ( Bound_Prim, Bound_rho, Bound_Rgas, Bound_Sound, Bound_Gamma, Riem, &
+                                 BC_Sign, Un, Normal, Area, BC_pAmb, Flux, Fmass )
+    else if (ksel == 4) then
+      call BC_Supersonic_Inflow ( Bound_Prim, Int_Prim, modfm, modfm1, modfm2, BC_Mach, BC_p0, BC_T0, &
+                                      BC_ci, BC_RANS, BC_rel_fac, BC_alpha, BC_beta, Normal, Area, Flux, Fmass )
     end if
 
     do s = 1, nprim
@@ -1671,7 +1912,7 @@ contains
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, f_ss_dev
     use MOSE_Lib_Riemann,              only: Riemann, rs_dev
     use MOSE_Lib_Shock_Detector,       only: sd_dev, SD_beta
-    use MOSE_Lib_Limiters,             only: rlimiter_MINMOD, SD_space_order, rlimiter, lim_dev
+    use MOSE_Lib_Limiters,             only: rlimiter_MINMOD, SD_space_order, rlimiter, rlimiter_b, lim_dev
 
     implicit none
     integer,  intent(in)    :: n1, n2, n3, Im, Jm, Km, Fm
@@ -1731,8 +1972,10 @@ contains
       d21 = (Prim2(s) - Prim1(s)) / Dist12
       d32 = (Prim3(s) - Prim2(s)) / Dist23
       d43 = (Prim4(s) - Prim3(s)) / Dist34
-      Prim_L(s) = Prim2(s) + beta_ * rlimiter ( lim_dev, d32, d21) * Dl2
-      Prim_R(s) = Prim3(s) - beta_ * rlimiter ( lim_dev, d43, d32) * Dl3
+      ! bounds of MOSE_open 1836d7d (Reconstruction on the connection face, Lib_BC_Fluxes_Connection): dl1/dll, dl0/dll and
+      ! dl2/dlr, dl1/dlr, exactly 2 on equal cells
+      Prim_L(s) = Prim2(s) + beta_ * rlimiter_b ( lim_dev, d32, d21, Dist23/Dl2, Dist12/Dl2 ) * Dl2
+      Prim_R(s) = Prim3(s) - beta_ * rlimiter_b ( lim_dev, d43, d32, Dist34/Dl3, Dist23/Dl3 ) * Dl3
     end do
 
     call co_rotot_Rtot_dev ( Prim_L(1:nsc), rho_L, Rtot_L )
@@ -1776,7 +2019,7 @@ contains
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, f_ss_dev
     use MOSE_Lib_Riemann,              only: Riemann, rs_dev
     use MOSE_Lib_Shock_Detector,       only: sd_dev, SD_beta
-    use MOSE_Lib_Limiters,             only: SD_space_order, rlimiter, lim_dev
+    use MOSE_Lib_Limiters,             only: SD_space_order, rlimiter, rlimiter_b, lim_dev
 
     implicit none
     integer,  intent(in)    :: n1, n2, n3, Im, Jm, Km, Fm
@@ -1830,8 +2073,9 @@ contains
       d21 = (q2 - q1) / Dist12
       d32 = (q3 - q2) / Dist23
       d43 = (q4 - q3) / Dist34
-      Prim_L(s) = q2 + beta_ * rlimiter ( lim_dev, d32, d21) * Dl2
-      Prim_R(s) = q3 - beta_ * rlimiter ( lim_dev, d43, d32) * Dl3
+      ! bounds of MOSE_open 1836d7d, as BC_Connection_Eul
+      Prim_L(s) = q2 + beta_ * rlimiter_b ( lim_dev, d32, d21, Dist23/Dl2, Dist12/Dl2 ) * Dl2
+      Prim_R(s) = q3 - beta_ * rlimiter_b ( lim_dev, d43, d32, Dist34/Dl3, Dist23/Dl3 ) * Dl3
     end do
 
     call co_rotot_Rtot_dev ( Prim_L(1:nsc), rho_L, Rtot_L )
@@ -2216,7 +2460,7 @@ contains
     !$acc routine seq
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, f_ss_dev
     use MOSE_Lib_Riemann,              only: Riemann, rs_dev
-    use MOSE_Lib_Limiters,             only: rlimiter_MINMOD, rlimiter, lim_dev
+    use MOSE_Lib_Limiters,             only: rlimiter_MINMOD, rlimiter, rlimiter_b, lim_dev
 
     implicit none
     integer,  intent(in)    :: n1, n2, n3, Im, Jm, Km, Fm
@@ -2278,8 +2522,9 @@ contains
       d21 = (Prim2(s)-Prim1(s))/Dist12
       d32 = (Prim3(s)-Prim2(s))/Dist23
       d43 = (Prim4(s)-Prim3(s))/Dist34
-      Prim_L(s) = Prim2(s) + rlimiter ( lim_dev, d32,d21)*Dl2
-      Prim_R(s) = Prim3(s) - rlimiter ( lim_dev, d43,d32)*Dl3
+      ! bounds of MOSE_open 1836d7d (Reconstruction on the periodic face, Lib_BC_Fluxes_Rotational)
+      Prim_L(s) = Prim2(s) + rlimiter_b ( lim_dev, d32, d21, Dist23/Dl2, Dist12/Dl2 )*Dl2
+      Prim_R(s) = Prim3(s) - rlimiter_b ( lim_dev, d43, d32, Dist34/Dl3, Dist23/Dl3 )*Dl3
     end do
 
     call co_rotot_Rtot_dev ( Prim_L(1:nsc), rho_L, Rtot_L )
@@ -2343,7 +2588,8 @@ contains
   !> turned), as the interior faces and BC_Connection_Visc of this code (MOSE_open main: the stencil metric by default, with
   !> mean the inverse of the mean of the inverses; equal on a mesh of revolution). Wall distance: the mean of the cell and
   !> the source. The cell gets -F, the source the same flux with (F_v, F_w) turned back, as BC_Rotational_Periodic_Eul.
-  !> nk = 1 (2D wedge): not ported, no flux (MOSE_open main adds there the -tau_thetatheta/r momentum term).
+  !> nk = 1 (2-D axisymmetric wedge): both faces 5 and 6, the face between the cell and its k ghost, momentum only (the
+  !> -tau_thetatheta/r term), as MOSE_open 5d40c95 with diffusive-metric = mean (see the branch below).
   subroutine BC_Rotational_Periodic_Visc ( PWARG, r, Mrec, Msrc, ynrec, ynsrc, n1, n2, n3, Im, Jm, Km, Fm, &
                                            Normal, Area, delthe )
     !$acc routine seq
@@ -2360,8 +2606,8 @@ contains
     real(R8), intent(inout) :: r(nprim, 1-gc:n1+gc, 1-gc:n2+gc, 1-gc:n3+gc)
     real(R8), intent(in)    :: Mrec(3,3), Msrc(3,3)   !< m_f of the cell and of the source of its image (not turned)
     real(R8), intent(in)    :: ynrec, ynsrc
-    integer  :: Ks, s, d, kk
-    real(R8) :: cd, sd, a2, a3, Waldis
+    integer  :: Ks, s, d, kk, gk, Kg
+    real(R8) :: cd, sd, a2, a3, Waldis, sgn, Ainv(3,3), Binv(3,3), Cm(3,3)
     real(R8) :: M(3,3), tmp(NPRIM_DEV)
     real(R8) :: Prim_loc(NPRIM_DEV), Prim_img(NPRIM_DEV), Prim_avg(NPRIM_DEV)
     real(R8) :: Visc_loc(NPRIM_DEV), Visc_img(NPRIM_DEV)
@@ -2369,7 +2615,64 @@ contains
     real(R8) :: Rot_ip(NPRIM_DEV), Rot_im(NPRIM_DEV), Rot_jp(NPRIM_DEV), Rot_jm(NPRIM_DEV)
     real(R8) :: G(NPRIM_DEV,3), G2(NPRIM_DEV,3), Flux(NPRIM_DEV)
 
-    if (n3 == 1) return            ! 2D wedge: not ported (see above)
+    if (n3 == 1) then
+      ! 2-D axisymmetric wedge (one cell in k), MOSE_open BC_Rotational_Periodic_Visc of 5d40c95 with diffusive-metric = mean:
+      ! the face between the cell and its k ghost (Ghost_Axysimmetry: the cell turned by delthe) computed as an interior
+      ! face, the k difference across it, the i and j differences averaged over the row of the cell and the same row
+      ! turned (the corner ghosts are not filled), the face metric the inverse of the mean of the two inverse metrics
+      ! (Face_Metric, as MOSE_open with mean; Mgho = m_f of the k ghost, the exact rotation of the cell). Momentum only: the
+      ! mass, energy and scalar fluxes of faces 5 and 6 cancel; without swirl the two faces carry -tau_thetatheta/r.
+      if ( delthe >= 0d0 .and. delthe <= 0d0 ) return      ! planar 2-D with 200 on k: the image is the cell itself
+      gk  = guide(Fm,3)                 ! +1 on face 5 (ghost at k-1), -1 on face 6 (ghost at k+1)
+      Kg  = Km - gk
+      sgn = real ( 1 - 2*mod(Fm,2), R8 )   ! modfm2: +1 on face 6, -1 on face 5
+      cd = cos(delthe); sd = sin(delthe)
+      do s = 1, nprim
+        Prim_loc(s) = PCELL(s,Im,Jm,Km); Prim_img(s) = PCELL(s,Im,Jm,Kg)
+      end do
+      call Visc_Variables ( Prim_loc, Visc_loc )
+      call Visc_Variables ( Prim_img, Visc_img )
+      do s = 1, nprim; tmp(s) = PCELL(s,Im+1,Jm,Km); end do; call Visc_Variables ( tmp, Visc_ip )
+      do s = 1, nprim; tmp(s) = PCELL(s,Im-1,Jm,Km); end do; call Visc_Variables ( tmp, Visc_im )
+      do s = 1, nprim; tmp(s) = PCELL(s,Im,Jm+1,Km); end do; call Visc_Variables ( tmp, Visc_jp )
+      do s = 1, nprim; tmp(s) = PCELL(s,Im,Jm-1,Km); end do; call Visc_Variables ( tmp, Visc_jm )
+      ! the image row: the same values, v and w turned as in Ghost_Axysimmetry (MOSE_open Rotated)
+      do s = 1, nprim
+        Rot_ip(s) = Visc_ip(s); Rot_im(s) = Visc_im(s); Rot_jp(s) = Visc_jp(s); Rot_jm(s) = Visc_jm(s)
+      end do
+      Rot_ip(nv) = Visc_ip(nv)*cd + gk*Visc_ip(nw)*sd; Rot_ip(nw) = Visc_ip(nv)*sd*(-gk) + Visc_ip(nw)*cd
+      Rot_im(nv) = Visc_im(nv)*cd + gk*Visc_im(nw)*sd; Rot_im(nw) = Visc_im(nv)*sd*(-gk) + Visc_im(nw)*cd
+      Rot_jp(nv) = Visc_jp(nv)*cd + gk*Visc_jp(nw)*sd; Rot_jp(nw) = Visc_jp(nv)*sd*(-gk) + Visc_jp(nw)*cd
+      Rot_jm(nv) = Visc_jm(nv)*cd + gk*Visc_jm(nw)*sd; Rot_jm(nw) = Visc_jm(nv)*sd*(-gk) + Visc_jm(nw)*cd
+      do s = 1, nprim
+        G(s,3) = ( Visc_img(s) - Visc_loc(s) ) * sgn
+        G(s,1) = ( Visc_ip(s) - Visc_im(s) + Rot_ip(s) - Rot_im(s) ) * 0.25d0
+        G(s,2) = ( Visc_jp(s) - Visc_jm(s) + Rot_jp(s) - Rot_jm(s) ) * 0.25d0
+      end do
+      ! Face_Metric: Inverse3 ( 0.5 ( Inverse3(Mrec) + Inverse3(Mgho) ) )
+      call Inverse3_seq ( Mrec, Ainv )
+      call Inverse3_seq ( Msrc, Binv )
+      do d = 1, 3
+        do kk = 1, 3
+          Cm(d,kk) = 0.5d0 * ( Ainv(d,kk) + Binv(d,kk) )
+        end do
+      end do
+      call Inverse3_seq ( Cm, M )
+      do kk = 1, 3
+        do s = 1, nprim
+          G2(s,kk) = G(s,1)*M(1,kk) + G(s,2)*M(2,kk) + G(s,3)*M(3,kk)
+        end do
+      end do
+      do s = 1, nprim
+        Prim_avg(s) = 0.5d0*( Prim_loc(s) + Prim_img(s) )
+      end do
+      Waldis = 0.5d0*( ynrec + ynsrc )
+      call Compute_Diffusive_Flux ( Prim_avg, G2, Area, Normal, Waldis, Flux )
+      do s = nu, nw
+        WRCELL(s,Im,Jm,Km) = WRCELL(s,Im,Jm,Km) - sgn * Flux(s)
+      end do
+      return
+    end if
     if (Fm /= 6) return            ! the record of face 6 computes the face for both cells
     Ks = 1
     cd = cos(delthe); sd = sin(delthe)
@@ -2439,6 +2742,32 @@ contains
   end subroutine BC_Rotational_Periodic_Visc
 
 
+  !> Inverse of a 3x3 matrix by its adjugate (MOSE_open Lib_Diffusive Inverse3, line by line), for Face_Metric.
+  subroutine Inverse3_seq ( A, B )
+    !$acc routine seq
+    implicit none
+    real(R8), intent(in)  :: A(3,3)
+    real(R8), intent(out) :: B(3,3)
+    real(R8) :: det
+    integer  :: i, j
+    B(1,1) =  ( A(2,2)*A(3,3) - A(2,3)*A(3,2) )
+    B(1,2) = -( A(1,2)*A(3,3) - A(1,3)*A(3,2) )
+    B(1,3) =  ( A(1,2)*A(2,3) - A(1,3)*A(2,2) )
+    B(2,1) = -( A(2,1)*A(3,3) - A(2,3)*A(3,1) )
+    B(2,2) =  ( A(1,1)*A(3,3) - A(1,3)*A(3,1) )
+    B(2,3) = -( A(1,1)*A(2,3) - A(1,3)*A(2,1) )
+    B(3,1) =  ( A(2,1)*A(3,2) - A(2,2)*A(3,1) )
+    B(3,2) = -( A(1,1)*A(3,2) - A(1,2)*A(3,1) )
+    B(3,3) =  ( A(1,1)*A(2,2) - A(1,2)*A(2,1) )
+    det = A(1,1)*B(1,1) + A(1,2)*B(2,1) + A(1,3)*B(3,1)
+    do j = 1, 3
+      do i = 1, 3
+        B(i,j) = B(i,j) / det
+      end do
+    end do
+  end subroutine Inverse3_seq
+
+
   !> Device twin of Trapezoidal (isentropic cp/T integral). The host allocates a
   !> T_vec(n_points) where n_points spans the integer-Kelvin interval (can be
   !> hundreds-thousands) -> rewritten ARRAY-FREE: accumulate the trapezoidal
@@ -2486,9 +2815,13 @@ contains
   !> Device twin of BC_Inflow_Nozzle (type 22). Pressure-regime selector: outflow
   !> or p>=p0 -> error=1 (caller falls back to symmetry); else subsonic/supersonic
   !> nozzle. Full residual update r(:) += modfm2*Flux (mass+momentum+energy).
+  !> MOSE_open 420 (BC_Mach < 0, IO_BC_Open Nozzle_States; MOSE_open 448221e, d940565): BC_alpha = p_sub and BC_beta =
+  !> p_shock in Pa, BC_pDesign = p_design and -BC_Mach = rho_design, the supersonic design exit state of the record
+  !> computed once at set-up: p_sub <= p < p0 the inflow at T0, p0; p_shock <= p < p_sub the mass flux g; below both the
+  !> design state (BC_Nozzle_Supersonic, mode 2: no Newton on the face). The legacy 22 (BC_Mach >= 0) as before.
   subroutine BC_Inflow_Nozzle ( PWARG, r, n1, n2, n3, Im, Jm, Km, Fm, Normal, Area, t_Vec, &
                                     BC_Mach, BC_T0, BC_p0, BC_rel_fac, BC_alpha, BC_beta, BC_pAmb, &
-                                    BC_ci, BC_RANS, error )
+                                    BC_ci, BC_RANS, error, BC_pDesign )
     !$acc routine seq
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, f_ss_dev, f_cp_dev
     implicit none
@@ -2503,10 +2836,11 @@ contains
     real(R8), intent(inout) :: wr(nrw, nprim)   ! Res var-last: coalesced residual WRITE target
     real(R8), intent(inout) :: r(nprim, 1-gc:n1+gc, 1-gc:n2+gc, 1-gc:n3+gc)
     integer,  intent(out)   :: error
+    real(R8), intent(in)    :: BC_pDesign
     integer  :: modfm, modfm1, modfm2, gstep, Int_i, Int_j, Int_k, dir, s, Tint(2)
     real(R8) :: Bound_Prim(NPRIM_DEV), Int_Prim(NPRIM_DEV), Un, BC_Sign
     real(R8) :: Bound_rho, Bound_Rgas, Bound_Sound, Bound_Gamma, Riem, InOut, Flux(NPRIM_DEV), Fmass
-    real(R8) :: T, Tdiff, cp, pSub, pSup, g
+    real(R8) :: T, Tdiff, cp, pSub, pSup, g, sA, sB, sC, sMode
 
     error  = 0
     dir    = (Fm + 1)/2
@@ -2525,8 +2859,13 @@ contains
       Int_Prim(s)   = PCELL(s, Int_i, Int_j, Int_k)
     end do
 
-    pSub = BC_alpha * 1.d5
-    pSup = BC_beta  * 1.d5
+    if ( BC_Mach < 0d0 ) then      ! MOSE_open 420: p_sub and p_shock in Pa
+      pSub = BC_alpha
+      pSup = BC_beta
+    else                           ! legacy 22: p_sub and p_sup in bar
+      pSub = BC_alpha * 1.d5
+      pSup = BC_beta  * 1.d5
+    end if
     g    = BC_pAmb
     BC_Sign = real(modfm2, R8)
 
@@ -2552,13 +2891,17 @@ contains
                                     -10d0, BC_ci, BC_RANS, BC_T0, g, BC_rel_fac, BC_Sign, t_Vec, &
                                     Normal, Area, Flux, Fmass )
     else
-      if (BC_Mach == 0d0) then
-        call BC_Nozzle_Supersonic ( Bound_Prim, Int_Prim, modfm, modfm1, modfm2, g, BC_p0, &
-                                        BC_T0, BC_ci, BC_RANS, 0d0, 0d0, Normal, Area, Flux, Fmass, 1d0 )
+      ! one call site (the fort2 crash of nvhpc 24.11 on a second inlined copy, db09a15): mode 2 the design state of a
+      ! MOSE_open 420 (p_design, rho_design), 1 the g-driven Newton (legacy 22, mach = 0), 0 the Mach-driven one
+      if (BC_Mach < 0d0) then
+        sA = g;       sB = BC_pDesign; sC = - BC_Mach; sMode = 2d0
+      else if (BC_Mach == 0d0) then
+        sA = g;       sB = BC_p0;      sC = BC_T0;     sMode = 1d0
       else
-        call BC_Nozzle_Supersonic ( Bound_Prim, Int_Prim, modfm, modfm1, modfm2, BC_Mach, BC_p0, &
-                                        BC_T0, BC_ci, BC_RANS, 0d0, 0d0, Normal, Area, Flux, Fmass, 0d0 )
+        sA = BC_Mach; sB = BC_p0;      sC = BC_T0;     sMode = 0d0
       end if
+      call BC_Nozzle_Supersonic ( Bound_Prim, Int_Prim, modfm, modfm1, modfm2, sA, sB, &
+                                      sC, BC_ci, BC_RANS, 0d0, 0d0, Normal, Area, Flux, Fmass, sMode )
     end if
 
     do s = 1, nprim
@@ -2590,6 +2933,18 @@ contains
     real(R8) :: h0_, cpSup, dcpSup, hSup, uSup, Sup_h0_, duSup, Sup_p, dpSup, dh0_Sup, gamSup, dgamSup, daSup
     real(R8) :: fun_T, diff_h0_
 
+    if (BC_supersonic == 2d0) then
+      ! MOSE_open 420 (448221e): the supersonic design exit state of the record, computed at set-up (IO_BC_Open
+      ! Nozzle_Design_State): BC_p0 = p_design, BC_T0 = rho_design; the ghost state moves along the face normal
+      Sup_Rgas = 0d0
+      do s = 1, nsc
+        Sup_Rgas = Sup_Rgas + BC_ci(s) * Ri_tab(s)
+      end do
+      Sup_Prim(np) = BC_p0
+      Sup_rho      = BC_T0
+      Sup_T        = BC_p0 / ( Sup_Rgas * BC_T0 )
+      diff_h0_     = 0d0
+    else
     h0_ = 0d0; Sup_Rgas = 0d0
     do s = 1, nsc
       h0_      = h0_      + BC_ci(s) * f_tabT( BC_T0, s, h_tab )
@@ -2630,9 +2985,10 @@ contains
     call Trapezoidal ( Sup_T, BC_T0, BC_ci, Sup_Rgas, fun_T )
     Sup_Prim(np) = BC_p0/exp(fun_T)
     Sup_rho = Sup_Prim(np)/(Sup_Rgas*Sup_T)
+    end if
     do s = 1, nsc; Sup_Prim(s) = Sup_rho*BC_ci(s); end do
     Sup_Sound = f_ss_dev ( Sup_Prim(1:nsc), Sup_Prim(np), Sup_rho, Sup_Rgas )
-    if (BC_supersonic == 1.d0) then
+    if (BC_supersonic >= 1.d0) then
       Sup_Prim(nu) = g/Sup_rho*Normal(1); Sup_Prim(nv) = g/Sup_rho*Normal(2); Sup_Prim(nw) = g/Sup_rho*Normal(3)
     else
       Sup_Prim(nu) = g*Sup_Sound*Normal(1); Sup_Prim(nv) = g*Sup_Sound*Normal(2); Sup_Prim(nw) = g*Sup_Sound*Normal(3)

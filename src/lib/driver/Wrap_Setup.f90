@@ -47,7 +47,6 @@ contains
     use MOSE_Mod_GhostExchange, only: build_ghost_schedule, build_local_bc_index
     use MOSE_Mod_BC, only: Setup_BC_Device, Check_Device_Boundary_Types
     use MOSE_Mod_Explicit, only: Setup_Device_Residency
-    use MOSE_IO_BC_Open, only: Resolve_Open_BC_Direction
 
     implicit none
     type(MOSE_simulation_type), intent(inout) :: simulation
@@ -99,9 +98,6 @@ contains
       if (mpi_is_root) write(*,'(A28,I1,A3)') ' Computing metrics for Grid ', m, '...'
       call Setup_Metrics ( simulation%domain(m) )
       if (mpi_is_root) write(*,'(A8)') ' ...done'
-      ! MOSE_open-dialect inflow records written 'normal': the angles from the face
-      ! normal, now that the metrics exist (no-op for a legacy bc file).
-      call Resolve_Open_BC_Direction ( simulation%domain(m) )
     end do
 
     ! Flatten the boundary-face list into plain device-mappable

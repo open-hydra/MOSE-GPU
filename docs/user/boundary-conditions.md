@@ -24,7 +24,7 @@ onto a closure of the GPU code.
 | 407 | inflow or outflow by the sign of the normal velocity | |
 | 420 | nozzle inlet | |
 | 410 | mapped state from a time-varying file | ghost from the file at the stage time, turbulence columns included, connection flux, as MOSE_open |
-| 501 | manifold connection | one rank only |
+| 501 | manifold connection, mean state of one block face | one rank only; the form of MOSE 1.0.0 (groups of outlet and inlet faces joined by a plenum) stops the run |
 
 ## Types that stop the run
 
@@ -32,7 +32,6 @@ onto a closure of the GPU code.
 |---|---|
 | 103 | coupled multi-solver wall |
 | 303, 304, 305–309 | walls with radiation, pyrolysis and the other wall models |
-| 408 | prescribed-velocity inlet |
 | 409 | other inlets |
 | 502 | solid-rocket-motor grain |
 | 503–506 | ablating and gas–surface-interaction walls |
@@ -48,8 +47,9 @@ These differences are known and do not appear in any test of MOSE:
   in MOSE.
 - **Mass-flux inlets with outward flow.** MOSE-GPU keeps injecting; MOSE closes the face.
 
-The inflow direction `normal` uses the same formula as MOSE, including its defect on faces without an x component: see
-[Known Differences](../vv/known-differences.md).
+The inflow direction `normal` follows MOSE 1.0.0: the gas enters along the normal of the face, and one angle `normal` is
+the azimuth or the elevation of that normal. The formula of before lost the direction on faces without an x component:
+see [Known Differences](../vv/known-differences.md).
 
 ## Checking a boundary file
 

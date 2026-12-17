@@ -83,8 +83,11 @@ contains
     if (.not. has(fini, gp, 'vnn-diff')) &
       call put(fini, gp, 'vnn-diff', '0', 'MOSE_open has no species-diffusion time-step limit')
     call copy(fini, sN, 'cfl-rise-threshold', gp, 'cfl-rise-threshold')
-    ! dt-rule (GPU key, also in [MOSE-Numerics]): additive = the time step of MOSE_open main; absent = min, the previous one
+    ! dt-rule (GPU key, also in [MOSE-Numerics]): additive = the time step of MOSE_open main. Absent: auto, the rule of
+    ! MOSE_open 1.0.0 (667fc3c, its only rule) where the GPU has all of it, the previous min rule elsewhere (Compute_dt)
     call copy(fini, sN, 'dt-rule',            gp, 'dt-rule')
+    if (.not. has(fini, gp, 'dt-rule')) &
+      call put(fini, gp, 'dt-rule', 'auto', 'MOSE_open 1.0.0 time step (667fc3c): additive, min where the GPU lacks part of it')
     ! multirate (GPU keys, also in [MOSE-Numerics]; MOSE_open has no multirate): Lib_Multirate_Base
     call copy(fini, sN, 'multirate',          gs, 'multirate')
     call copy(fini, sN, 'mr-ratio',           gs, 'mr-ratio')
@@ -218,10 +221,11 @@ contains
     ! the GPU code (IO_Ini): written here so that OUTPUT/input.translated.ini states them.
     if (.not. has(fini, gs, 'extrapolation-ghost')) &
       call put(fini, gs, 'extrapolation-ghost', 'cubic', 'MOSE_open Lib_Ghost: cubic ghost cells on the 400 faces')
-    ! the same case default fills the ghosts of the viscous walls (301-304) by cubic extrapolation, and before the RANS
-    ! sources Ghost_Wall_Extrapolation copies the boundary cell's turbulence into the wall ghost
+    ! MOSE_open 1.0.0 (601cef9) fills the ghosts of the walls (301, 302, 103) and of the 400 faces once, from the wall
+    ! values (Lib_Ghost Ghost_Wall): wall-ghost = wall-value, under which extrapolation-ghost and rans-wall-ghost do not act
+    ! (they describe the fills of MOSE_open before 601cef9: cubic, and the copy before the RANS sources)
     if (.not. has(fini, gs, 'wall-ghost')) &
-      call put(fini, gs, 'wall-ghost', 'cubic', 'MOSE_open Lib_Ghost: cubic ghost cells on the viscous walls')
+      call put(fini, gs, 'wall-ghost', 'wall-value', 'MOSE_open 1.0.0 Ghost_Wall (601cef9): walls and 400 faces from the wall values')
     if (.not. has(fini, gs, 'rans-wall-ghost')) &
       call put(fini, gs, 'rans-wall-ghost', 'copy', 'MOSE_open Ghost_Wall_Extrapolation: turbulence ghost = boundary cell')
     ! MOSE_open Newstate calls Check_And_Fix_State on every cell after every update: stop on p < 0 or a NaN
@@ -258,7 +262,25 @@ contains
       if (trim(model) /= 'laminar') then
         call copy(fini, sT, 'Prt', gr, 'Prt')
         call copy(fini, sT, 'Sct', gr, 'Sct')
-        if (as_logical(gets(fini, sT, 'point-implicit', 'true'))) then
+        ! MOSE_open 1.0.0 (69f3ccc, 6dd72b2): the point-implicit factor serves steady runs only; in a time-accurate run the
+        ! turbulence sources are explicit whatever point-implicit says, and the time step takes their stiffness bound
+        ! (dt-rule additive or auto, Mod_dt). A warning when input.ini sets point-implicit = true there; the -RC models
+        ! warn that they hold for steady flows (MOSE_open Assign_Setup, Print_Warnings)
+        if (as_logical(gets(fini, sN, 'time-accurate', 'false'))) then
+          if (has(fini, sT, 'point-implicit')) then
+            if (as_logical(gets(fini, sT, 'point-implicit', 'true'))) &
+              call warn_open('point-implicit is not applied in time-accurate runs: the turbulence sources are explicit, '// &
+                             'and the time step includes their stiffness.')
+          end if
+          if (index(model, '-RC') > 0) &
+            call warn_open('The rotation-curvature correction (-RC) omits the time derivative of the strain-rate tensor: '// &
+                           'it holds for steady flows only.')
+          ! dt-rule = min (a GPU key) would drop the stiffness bound of the explicit sources from the step
+          if (trim(gets(fini, sN, 'dt-rule', 'auto')) == 'min') &
+            call stop_open('dt-rule = min drops the stiffness bound of the turbulence sources from the time step: '// &
+                           'use auto or additive in a time-accurate run with turbulence')
+          call put(fini, gr, 'point-implicit', 'f', '[' // trim(sT) // '] point-implicit: explicit sources in a time-accurate run (MOSE_open 69f3ccc)')
+        else if (as_logical(gets(fini, sT, 'point-implicit', 'true'))) then
           call put(fini, gr, 'point-implicit', 't', '[' // trim(sT) // '] point-implicit (MOSE_open default true)')
         else
           call put(fini, gr, 'point-implicit', 'f', '[' // trim(sT) // '] point-implicit')
@@ -276,6 +298,13 @@ contains
           call put(fini, gr, 'sst-production', trim(v), '[' // trim(sT) // '] sst-production')
         case default
           call stop_open('[' // trim(sT) // '] sst-production = ' // trim(v) // ': incompressible or compressible')
+        end select
+        v = gets(fini, sT, 'sst-dilatation-dissipation', 'none')
+        select case (trim(v))
+        case ('none', 'wilcox', 'zeman')
+          call put(fini, gr, 'sst-dilatation-dissipation', trim(v), '[' // trim(sT) // '] sst-dilatation-dissipation')
+        case default
+          call stop_open('[' // trim(sT) // '] sst-dilatation-dissipation = ' // trim(v) // ': none, wilcox or zeman')
         end select
         ! k in the total energy = [MOSE-RANS] k-coupling: the -2/3 rho k delta_ij of the stress (stress_dev = 2 in
         ! diff_physics.inc, Compute_Diffusive_Flux, Lib_BC) and the k source out of the mean-flow energy (sst_body.inc,

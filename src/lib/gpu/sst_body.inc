@@ -85,10 +85,12 @@
       if ( sst_comp_c(1) ) Prod(1) = Prod(1) - 2d0/3d0 * mi_t * Divel**2
 #ifdef MOSE_RC_KERNEL
       ! Rotation/curvature correction, Smirnov & Menter (2009), TMR SST-RC (MOSE_open Lib_SST SST_Blk)
-      rstar  = rc1_f(WR(i,j,k))
+      ! rc1 is 2 r*/(1 + r*) (RC_Terms_Blk); where the vorticity vanishes rc2 is zero, and so is rtilde
+      rc1    = rc1_f(WR(i,j,k))
       Drc    = sqrt( max ( S**2, 0.09d0*ome**2) )
-      rtilde = rc2_f(WR(i,j,k)) / ( max(O, 1d-30)*Drc**3 )
-      frot   = (1.d0 + cr1)*(2.d0*rstar/(1.d0 + rstar))*(1.d0 - cr3*atan(cr2*rtilde)) - cr1
+      rtilde = 0d0
+      if ( O > 0d0 ) rtilde = rc2_f(WR(i,j,k)) / ( O*Drc**3 )
+      frot   = (1.d0 + cr1)*rc1*(1.d0 - cr3*atan(cr2*rtilde)) - cr1
       fr1    = max ( min(frot, 1.25d0), 0d0 )
       Prod(1) = fr1*Prod(1)
 #endif
@@ -104,8 +106,31 @@
       Diff = 2d0*(1d0-F(1))*rho*sigma_w2/ome*dkDotdw
 
       ! Dissipation
+#if defined(MOSE_SSTDD_KERNEL) || defined(MOSE_RC_KERNEL)
+      ! Dilatation dissipation (sst-dilatation-dissipation, MOSE_open 1.0.0 Lib_SST 9c25457; Rumsey, NASA/TM-2009-215705,
+      ! eqs. 40-43): the destruction coefficients become beta* (1 + xi F(Mt)) and max(beta - beta* xi F(Mt), 0),
+      ! Mt = sqrt(2k)/a. Wilcox: xi F = 2 (Mt^2 - 0.25^2) for Mt > 0.25; Zeman: xi F = 0.75 (1 - exp(-((Mt - 0.2)/0.66)^2))
+      ! for Mt > 0.2. With none Fdd = 0 and the coefficients are beta* and beta exactly. Only in the twins of Mod_SST.
+      Fdd = 0d0
+      if ( sst_dd_c(1) > 0 ) then
+        do a = 1, nsc   ! a: the integer index of the kernel (s would clash with the strain S)
+          rhoi_(a) = PS(a,i,j,k)
+        end do
+        Mach_t = sqrt ( 2d0 * kap ) / f_ss_dev ( rhoi_, PS(np,i,j,k), rho, Rg_c_f(WR(i,j,k)) )
+        if ( sst_dd_c(1) == 1 ) then
+          if ( Mach_t > 0.25d0 ) Fdd = 2d0 * ( Mach_t**2 - 0.25d0**2 )
+        else
+          if ( Mach_t > 0.2d0 ) Fdd = 0.75d0 * ( 1d0 - exp ( -((Mach_t - 0.2d0) / 0.66d0)**2 ) )
+        end if
+      end if
+      bstar_c = beta_star * ( 1d0 + Fdd )
+      beta_c  = max ( beta - beta_star * Fdd, 0d0 )
+      Diss(1) = bstar_c*rho*kap*ome
+      Diss(2) = beta_c*rho*ome**2
+#else
       Diss(1) = beta_star*rho*kap*ome
       Diss(2) = beta*rho*ome**2
+#endif
 
       ! Source terms
       Source(1) = Prod(1) - Diss(1)
@@ -114,8 +139,21 @@
       ! SST k/omega source -> coalesced var-last R_flat (WR = flat cidx,
       ! the same macro the w-reads use). Completes the W-path residual writers on R_flat.
       if (pimp) then   ! Patankar treatment of the destruction terms (MOSE_open Lib_SST), box sweep only
+#if defined(MOSE_SSTDD_KERNEL) || defined(MOSE_RC_KERNEL)
+        fk_ = 1d0 / ( 1d0 + dtl(i,j,k) * bstar_c * ome )
+        fw_ = 1d0 / ( 1d0 + dtl(i,j,k) * 2d0 * beta_c * ome )
+#else
         fk_ = 1d0 / ( 1d0 + dtl(i,j,k) * beta_star * ome )
         fw_ = 1d0 / ( 1d0 + dtl(i,j,k) * 2d0 * beta * ome )
+#endif
+      ! Point-implicit factor of steady runs (MOSE_open 1.0.0, 2cc7bc9): it multiplies the whole increment of its row, the
+      ! fluxes already in R_flat here and the source below, so the steady state does not depend on the step (Yee and Shinn,
+      ! NASA TM-89415, eq. 3.1; Pulliam, AIAA 93-3360, eq. 8).
+        ! With k in the total energy the energy row first takes 1 - fk times the residual of the k row (the point-implicit
+        ! system of the k and energy rows, MOSE_open ee1258f; written 1 - fk as the CPU, see Lib_SST)
+        if (k_energy_coupling) R_flat(WR(i,j,k), np) = R_flat(WR(i,j,k), np) + ( 1d0 - fk_ ) * R_flat(WR(i,j,k), nt)
+        R_flat(WR(i,j,k), nt)   = R_flat(WR(i,j,k), nt)   * fk_
+        R_flat(WR(i,j,k), nt+1) = R_flat(WR(i,j,k), nt+1) * fw_
         R_flat(WR(i,j,k), nt)   = R_flat(WR(i,j,k), nt)   - Source(1) * Volume(i,j,k) * fk_
         R_flat(WR(i,j,k), nt+1) = R_flat(WR(i,j,k), nt+1) - Source(2) * Volume(i,j,k) * fw_
       else

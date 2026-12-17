@@ -6,12 +6,16 @@
     lm = 0.5d0*dlc(0); lp = 0.5d0*dlc(1)
     if (SD) then; beta_order = bet; else; beta_order = 1d0; endif
     idl0 = 1d0/l0; idl1 = 1d0/l1; idl2 = 1d0/l2
+    ! the bounds of the limited slopes (MOSE_open 1836d7d, Lib_Reconstruction): the ratios of the distances between the
+    ! centres to the half length of the cell, dl1/dll, dl0/dll for the cell before the face and dl2/dlr, dl1/dlr for the one
+    ! after it, formed by division so that equal cells give exactly 2
+    bxl = l1/lm; byl = l0/lm; bxr = l2/lp; byr = l1/lp
     do ss = 1, nprim
       slope0 = (p0(ss)-pm1(ss))*idl0
       slope1 = (pp1(ss)-p0(ss))*idl1
       slope2 = (pp2(ss)-pp1(ss))*idl2
-      slopel = rlimiter_d(limv, slope1, slope0)   ! the limiter of the case (lim_dev): minmod verbatim for limv = 1
-      sloper = rlimiter_d(limv, slope2, slope1)
+      slopel = rlimiter_d(limv, slope1, slope0, bxl, byl)   ! the limiter of the case (lim_dev): minmod verbatim for limv = 1
+      sloper = rlimiter_d(limv, slope2, slope1, bxr, byr)
       Prim1(ss) = p0(ss)  + beta_order*slopel*lm
       Prim4(ss) = pp1(ss) - beta_order*sloper*lp
     end do

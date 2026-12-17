@@ -14,7 +14,7 @@
 #else
                                 dtlocal, n, cfl, vnn, rampa_fac, dtglobal, urs, nur, prec, additive, stiffc )
 #endif
-    use MOSE_Field_m, only: dt_f, n_cache_f
+    use MOSE_Field_m, only: dt_f, n_cache_f, wcen_f, dt_wedge_on, yn_dt_f
     use MOSE_Mod_SST, only: SST_Eddy_Viscosity
     use MOSE_Mod_Spalart, only: Spalart_Eddy_Viscosity
     use MOSE_Mod_Wilcox2006, only: Wilcox2006_Eddy_Viscosity
@@ -32,7 +32,8 @@
     real(R8), intent(in) :: urs(nur)   ! Lib_Preconditioning ur_f: Ur of the cells (prec), 1 element otherwise
     logical,  intent(in) :: prec       ! integration-variables = prec
     logical,  intent(in) :: additive   ! dt-rule = additive (MOSE_open main)
-    real(R8), intent(in) :: stiffc     ! additive rule: 1/dt += stiffc omega (explicit SST sources), 0 otherwise
+    real(R8), intent(in) :: stiffc     ! additive rule, explicit turbulence sources: > 0, 1/dt += stiffc omega (SST, Wilcox);
+                                       ! < 0, 1/dt += |stiffc| nu~/d^2 (SA, d from yn_dt_f); 0 otherwise
     real(R8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: m_f
     real(R8), dimension(3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: dl_f
     real(R8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: rho_c, Rg_c, mil_c
@@ -52,11 +53,15 @@
     integer  :: Tia(2)
     real(R8) :: ra_c, ra_v, gn_, c12_, c13_, c23_, ss_, qp_, mr_, Ta_, Tdfa_, cpa_, cva_, mila_, kla_, Dmx_, Dkm_
     real(R8) :: Dka(NPRIM_DEV)
+    ! the wedge term s_h (MOSE_open 8565f03)
+    logical  :: wedge_
+    real(R8) :: rcw_, er2_, er3_, nue_, sx_, sr_, sh_
     call field_block_index_params(b, boff, pi, pj)
+    wedge_ = dt_wedge_on
 
     !$acc data copyin(m_f, dl_f, rho_c, Rg_c, mil_c) copyout(dtlocal) copy(dtglobal)
     !$acc parallel loop collapse(3) gang vector reduction(min:dtglobal) &
-    !$acc&  present(P_flat, m_f, dl_f, rho_c, Rg_c, mil_c, dtlocal, dt_f, urs) &
+    !$acc&  present(P_flat, m_f, dl_f, rho_c, Rg_c, mil_c, dtlocal, dt_f, urs, wcen_f, yn_dt_f) &
 #ifdef MOSE_MCDIFF_KERNEL
     !$acc&  private(pl, vel, versor, Gvel0, rkw, c0, s, d, T_i, Tint, Tc_, Tdf_, Dmax_, Dk, Tia, Dka)
 #else
@@ -81,7 +86,10 @@
       !   1/dt = sum_d lambda_d |grad xi_d| / cfl + D_max sum_d |grad xi_d|^2 / vnn  (+ stiffc omega),
       ! grad xi_d the row d of the cell metric; in 3-D the viscous rate takes the skew factor (2 + m + 1/m)/4 on cells
       ! whose three directions are skewed against each other; D_max the largest diffusivity of momentum, energy, species
-      ! and nu~ (SA). The wedge term s_h of MOSE_open is not here: the host stops the rule on meshes with ndir /= 3.
+      ! and nu~ (SA). On a 2-D axisymmetric wedge with viscosity (wedge_) the increase of the row sum from the stress of the
+      ! wedge faces, s_h/4 (MOSE_open 8565f03):
+      !   s_h = nu_e max( 4/3 / r^2 + 2/3 (sum_d |M(d,x)| + sum_d |M(d,:).e_r|) / r , 1/r^2 + sum_d |M(d,:).e_r| / r ),
+      ! nu_e = (mu + mu_t)/rho, r and e_r the distance of the cell centre from the x axis and the radial unit vector.
         ra_c = 0d0
         ra_v = 0d0
         do d = 1, ndir
@@ -146,13 +154,32 @@
             end if
           end if
           if ( RANS .and. eddy_dev == 2 ) Dmx_ = max( Dmx_, ( mila_ + pl(nt) ) / ( SIGMA_SA_DT * rho_c(i,j,k) ) )
-          dtc = 1d0 / ( ra_c / cfl + Dmx_ * ra_v / vnn )
+          sh_ = 0d0
+          if ( wedge_ ) then
+            rcw_ = sqrt( wcen_f(1,c0)**2 + wcen_f(2,c0)**2 )
+            if ( rcw_ > 0d0 ) then
+              er2_ = wcen_f(1,c0) / rcw_
+              er3_ = wcen_f(2,c0) / rcw_
+              nue_ = ( mila_ + mie ) / rho_c(i,j,k)
+              sx_  = 0d0
+              sr_  = 0d0
+              do d = 1, ndir
+                sx_ = sx_ + abs( m_f(d,1,i,j,k) )
+                sr_ = sr_ + abs( m_f(d,1,i,j,k)*0d0 + m_f(d,2,i,j,k)*er2_ + m_f(d,3,i,j,k)*er3_ )
+              end do
+              sh_ = nue_ * max( 4d0/3d0 / rcw_**2 + 2d0/3d0 * ( sx_ + sr_ ) / rcw_, 1d0 / rcw_**2 + sr_ / rcw_ )
+            end if
+          end if
+          dtc = 1d0 / ( ra_c / cfl + ( Dmx_ * ra_v + 0.25d0 * sh_ ) / vnn )
         else
           dtc = cfl / ra_c
         end if
-        ! explicit SST sources (time-accurate, point-implicit = false): the bound of their stiffness, MOSE_open
-        ! SST_Stiffness_Bound, so that dt d <= 1
+        ! explicit turbulence sources (time-accurate, point-implicit = false): the bound of their stiffness from the cell
+        ! alone, so that dt d <= 1 (MOSE_open 7309c11): SST_ and Wilcox2006_Stiffness_Bound, stiffc omega; Spalart_Stiffness
+        ! _Bound, 2 cw1 (1 + cw3^6)^(1/6) nu~/d^2 (no roughness on the GPU)
         if ( stiffc > 0d0 ) dtc = 1d0 / ( 1d0 / dtc + stiffc * max( pl(nt+1) / rho_c(i,j,k), 0d0 ) )
+        if ( stiffc < 0d0 ) dtc = 1d0 / ( 1d0 / dtc + &
+                                  ( - stiffc ) * max( pl(nt) / rho_c(i,j,k), 0d0 ) / yn_dt_f(c0)**2 )
       else
       ! CFL condition per computational direction
       do d = 1, ndir

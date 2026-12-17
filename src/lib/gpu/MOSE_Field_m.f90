@@ -29,6 +29,7 @@ module MOSE_Field_m
   public :: Rg_c_f, mil_c_f                                    ! the flat twins of the Rg and viscosity caches
   public :: hr_f                                               ! the flat twin of hr_c (|dT|/T of the last chemistry step)
   public :: vol_f, dt_f
+  public :: wcen_f, dt_wedge_on, wedge_centres_setup, yn_dt_f, sa_stiffness_setup
   public :: dboff, dpi, dpj
   public :: P_flat, cidx, ncell_total
   !> The var-last twins of PO and R, sharing cidx/blk_off/ncell_total.
@@ -69,6 +70,14 @@ module MOSE_Field_m
   real(R8), allocatable, save :: hr_f(:)                 !< |dT|/T of the last chemistry step, twin of blk%hr_c
   real(R8), allocatable, save :: vol_f(:)   !< 5s-a: cell volume, constant, filled once
   real(R8), allocatable, save :: dt_f(:)    !< 5s-a: the local time step, mirrored by both its writers
+  !> The 2-D axisymmetric wedge with viscosity (MOSE_open 8565f03, the hoop-stress term s_h of the time step): y and z of
+  !> the cell centre (the mean of the 8 nodes), per flat row (one element of each when there is no such wedge); dt_wedge_on
+  !> says which.
+  real(R8), allocatable, save :: wcen_f(:,:)
+  !> The stiffness bound of explicit Spalart-Allmaras sources in the time step (MOSE_open 7309c11), 2 cw1 (1 + cw3^6)^(1/6)
+  !> nu~/d^2: the wall distance d of every cell per flat row (one element when the bound is not taken).
+  real(R8), allocatable, save :: yn_dt_f(:)
+  logical,  save :: dt_wedge_on = .false.
   integer,  save :: n_cache_f = 1        !< 1 while the flat caches do not exist: the kernels skip the store
 
 contains
@@ -100,6 +109,73 @@ contains
   !> and passes them in as firstprivate scalars. boff = 0-based cell offset of block b;
   !> pi/pj = padded i/j extents (ni+2gc, nj+2gc). Row of (i,j,k) is then
   !>   boff + (i+gc-1) + (j+gc-1)*pi + (k+gc-1)*pi*pj + 1   (1-based, == cidx).
+  !> wcen_f for the wedge term of the time step (Compute_dt, dt_blk.inc): on a 2-D axisymmetric wedge with viscosity
+  !> (wedge = .true.) y and z of the centre of every interior cell of the local blocks, 0.125 times the sum of the 8 nodes in
+  !> the order of MOSE_open Mod_dt (8565f03); otherwise one element. Once, resident on the device.
+  subroutine wedge_centres_setup ( domain, wedge )
+    use MOSE_Types_m
+    use MOSE_Mod_MPI, only: is_local_block
+    implicit none
+    type(MOSE_domain_type), intent(in) :: domain
+    logical, intent(in) :: wedge
+    integer  :: b, i, j, k, boff, pi, pj, c0
+    real(R8) :: cen(3)
+    if ( allocated(wcen_f) ) return
+    dt_wedge_on = wedge
+    if ( .not. wedge ) then
+      allocate ( wcen_f(2,1) ); wcen_f = 0.0_R8
+      !$acc enter data copyin(wcen_f)
+      return
+    end if
+    allocate ( wcen_f(2,ncell_total) ); wcen_f = 0.0_R8
+    do b = 1, domain % nb
+      if ( .not. is_local_block(b) ) cycle
+      call field_block_index_params ( b, boff, pi, pj )
+      associate ( nd => domain % blk(b) % node )
+      do k = 1, domain % blk(b) % dim(3)
+      do j = 1, domain % blk(b) % dim(2)
+      do i = 1, domain % blk(b) % dim(1)
+        cen = 0.125d0 * ( nd(i  ,j  ,k  )%c + nd(i-1,j  ,k  )%c + nd(i  ,j-1,k  )%c + nd(i-1,j-1,k  )%c + &
+                          nd(i  ,j  ,k-1)%c + nd(i-1,j  ,k-1)%c + nd(i  ,j-1,k-1)%c + nd(i-1,j-1,k-1)%c )
+        c0 = boff + (i+gc-1) + (j+gc-1)*pi + (k+gc-1)*pi*pj + 1
+        wcen_f(1,c0) = cen(2)
+        wcen_f(2,c0) = cen(3)
+      end do; end do; end do
+      end associate
+    end do
+    !$acc enter data copyin(wcen_f)
+  end subroutine wedge_centres_setup
+
+
+  !> yn_dt_f for the Spalart-Allmaras stiffness bound of the time step (on = the bound is taken): the wall distance of every
+  !> interior cell of the local blocks, per flat row; otherwise one element. Once, resident on the device.
+  subroutine sa_stiffness_setup ( domain, on )
+    use MOSE_Types_m
+    implicit none
+    type(MOSE_domain_type), intent(in) :: domain
+    logical, intent(in) :: on
+    integer :: b, i, j, k, boff, pi, pj, c0
+    if ( allocated(yn_dt_f) ) return
+    if ( .not. on ) then
+      allocate ( yn_dt_f(1) ); yn_dt_f = 0.0_R8
+      !$acc enter data copyin(yn_dt_f)
+      return
+    end if
+    allocate ( yn_dt_f(ncell_total) ); yn_dt_f = 0.0_R8
+    do b = 1, domain % nb
+      if ( .not. is_local_block(b) ) cycle
+      call field_block_index_params ( b, boff, pi, pj )
+      do k = 1, domain % blk(b) % dim(3)
+      do j = 1, domain % blk(b) % dim(2)
+      do i = 1, domain % blk(b) % dim(1)
+        c0 = boff + (i+gc-1) + (j+gc-1)*pi + (k+gc-1)*pi*pj + 1
+        yn_dt_f(c0) = domain % blk(b) % yn(i,j,k)
+      end do; end do; end do
+    end do
+    !$acc enter data copyin(yn_dt_f)
+  end subroutine sa_stiffness_setup
+
+
   subroutine field_block_index_params(b, boff, pi, pj)
     integer, intent(in)  :: b
     integer, intent(out) :: boff, pi, pj

@@ -21,7 +21,7 @@ ONE_PROPERTY = set([101, 103, 201, 410, 420, 501, 502]) | set(range(301, 310)) |
 # Types MOSE_GPU refuses or restricts (kept in sync with IO_BC_Open.f90).
 RESTRICTED = {
     404: "exact only with rel_fac = 1",
-    405: "requires Mach > 1; 'normal' direction only on x-aligned faces",
+    405: "the supersonic closure at any Mach; 'normal' along the face normal into the domain",
     409: "not supported",
 }
 

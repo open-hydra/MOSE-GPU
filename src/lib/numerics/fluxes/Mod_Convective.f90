@@ -157,14 +157,16 @@ contains
   end subroutine co_rotot_Rtot_d
 
   !> The device limiter dispatched by the kernel's limv argument (= lim_dev): 1 minmod (verbatim rlimiter_MINMOD_d),
-  !> 2 vanleer, 3 vanalbada, 4 mc, 5 superbee (Lib_Limiters rlimiter).
-  attributes(device) pure function rlimiter_d(lim, x, y) result(result)
+  !> 2 vanleer, 3 vanalbada, 4 mc, 5 superbee, with the bounds cx, cy of MOSE_open 1836d7d (Lib_Limiters rlimiter_b): for
+  !> r > 0, phi <= cx and phi <= cy*r, so that the value of the cell at the face stays between the cell and the neighbour
+  !> across it on a line of cells of any lengths; on equal cells cx = cy = 2 exactly and the slope is the limiter's own.
+  attributes(device) pure function rlimiter_d(lim, x, y, cx, cy) result(result)
     !$acc routine seq
     integer,  intent(in) :: lim
-    real(R8), intent(in) :: x, y
+    real(R8), intent(in) :: x, y, cx, cy
     real(R8) :: ru, phi, result
     select case (lim)
-    case (1)   ! Min-Mod: the statements of rlimiter_MINMOD (bit-identical)
+    case (1)   ! Min-Mod: the statements of rlimiter_MINMOD (bit-identical), no bound
       result = 0.d0
       if (x*y<0.d0) return
       result = x
@@ -172,18 +174,22 @@ contains
     case (2)   ! Van Leer (rlimiter_VANLEER)
       ru = y/(x + 1d-30)
       phi = (ru+abs(ru))/(1d0+abs(ru))
+      phi = min(phi,cx,max(cy*ru,0d0))
       result = phi*x
-    case (3)   ! Van Albada (rlimiter_VANALBADA)
+    case (3)   ! Van Albada (rlimiter_VANALBADA): the bounds for ru > 0 only
       ru = y/(x+1d-30)
       phi = (ru*ru+ru)/(1d0+ru*ru)
+      if (ru>0d0) phi = min(phi,cx,cy*ru)
       result = phi*x
     case (4)   ! MC (rlimiter_MC: maxval/minval of the same values)
       ru = y/(x+1d-30)
       phi = max(0d0, min(2d0*ru, 0.5d0*(1d0+ru), 2d0))
+      phi = min(phi,cx,max(cy*ru,0d0))
       result = phi*x
     case (5)   ! Super-Bee (rlimiter_SB)
       ru = y/(x+1d-30)
       phi = max(0d0, min(2d0*ru,1d0), min(ru,2d0))
+      phi = min(phi,cx,max(cy*ru,0d0))
       result = phi*x
     case default
       result = 0d0

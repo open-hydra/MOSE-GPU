@@ -618,6 +618,11 @@ contains
             bl(f)%gm(:,:,2,e) = bk%m_f(:,:,Ig_,Jg_,Kg_); bl(f)%gy(2,e) = bl(f)%gy(1,e)
           else if ( t == 3 .or. t == 5 .or. t == 6 ) then
             bl(f)%gm(:,:,1,e) = bk%m_f(:,:,Im,Jm,Km); bl(f)%gy(1,e) = bk%yn(Im,Jm,Km)
+          else if ( t == 2 ) then
+            ! the 2-D axisymmetric wedge (the 3D records stop above): the cell and its k ghost, the image of the viscous flux
+            ! of the wedge faces (BC_Rotational_Periodic_Visc, as bc_record_body.inc)
+            bl(f)%gm(:,:,1,e) = bk%m_f(:,:,Im,Jm,Km); bl(f)%gy(1,e) = bk%yn(Im,Jm,Km)
+            bl(f)%gm(:,:,2,e) = bk%m_f(:,:,Ig_,Jg_,Kg_); bl(f)%gy(2,e) = bl(f)%gy(1,e)
           end if
         end do
         lo = lo + domain % n_bf(b,fc)

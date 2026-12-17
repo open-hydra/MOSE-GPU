@@ -54,6 +54,9 @@ contains
     ! k-omega destruction and omega floor: SST physics, refused with any other model
     if ( self%active .and. index(obj_rans%rans_name, 'SST') == 0 ) &
       error stop 'omega-source-relax needs the SST model: not with Wilcox2006, SA, laminar or Euler'
+    ! the point-implicit factor of the sources (MOSE_open 2cc7bc9) divides the same k and omega rows: the two would stack
+    if ( self%active .and. obj_rans%point_implicit ) &
+      error stop 'omega-source-relax and point-implicit = t act on the same rows: set point-implicit = f'
     if ( self%active .and. mpi_is_root ) write(*,'(A,F7.1,A,ES9.2,A,F5.2,A,I0,A,I0,A,ES9.2)') &
       ' [omega-source-relax] on: tign ', self%tign, '  yeps ', self%yeps, '  chem-hr ', self%hreps, &
       '  fuel ', self%ifu, '  ox ', self%iox, '  omega floor ', self%omfloor

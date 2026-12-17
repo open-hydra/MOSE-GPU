@@ -63,5 +63,10 @@
           ! of the cell and of the source of its image, the cell next to the opposite k face (not turned: the routine turns it)
           Mrec_  = m_f(:,:,Im,Jm,Km);  ynrec_ = yn(Im,Jm,Km)
           Mgho_  = m_f(:,:,Im,Jm,nb3_-Km+1); yngho_ = yn(Im,Jm,nb3_-Km+1)
+          ! the 2-D axisymmetric wedge (one cell in k): the image is the k ghost of the cell, its metric the exact rotation of
+          ! the cell (BC_Extrapolate_Metrics), its wall distance that of the cell (MOSE_open: the source is the cell)
+          if ( nb3_ == 1 ) then
+            Mgho_ = m_f(:,:,Im,Jm,Kg_); yngho_ = ynrec_
+          end if
         end if
 #include "bc_record_apply.inc"

@@ -693,29 +693,34 @@ contains
       end if
 
       ! Fluxes computation
-      DiffHFlux = 0.0d0
       Flux = 0.0d0
 
-      ! Diffusive mass fluxes — h_tab lookup inlined so the species loop
-      ! vectorizes (avoids function-call dispatch per species per face).
+      ! Diffusive mass fluxes
       do s = 1, nsc
         DmGradYi  = Dm(s) * dot_product ( Gradient(s,:), normal )     ! Dm * dyi/dn
         Flux(s) = rho * area * DmGradYi                               ! rho * Dm *dyi/dn * Area
+      enddo
+
+      ! Correction of the mass fluxes: with a different Dm for each species their sum is not zero
+      Flux(1:nsc) = Flux(1:nsc) - sum(Flux(1:nsc))*Prim(1:nsc)/rho
+
+      ! Enthalpy carried by the corrected mass fluxes, those of the species equations (area included): with the
+      ! uncorrected ones the energy flux would depend on the reference state of the enthalpies (MOSE_open f5430c8,
+      ! Lib_Diffusive.f90). h_tab lookup inlined so the species loop vectorizes.
+      DiffHFlux = 0.0d0
+      do s = 1, nsc
         hh1 = h_tab ( Tint(1), s )
         hh2 = h_tab ( Tint(2), s )
         hh  = hh1 + Tdiff * ( hh2 - hh1 )
-        DiffHFlux = DiffHFlux + DmGradYi * hh
+        DiffHFlux = DiffHFlux + Flux(s) * hh
       enddo
-
-      ! Correcting the mass flux for possible errors (sum must be zero)
-      Flux(1:nsc) = Flux(1:nsc) - sum(Flux(1:nsc))*Prim(1:nsc)/rho
 
       ! Momentum flux
       Flux(nu:nw) = area * Stress
 
       ! Diffusive enthalpy flux
       Flux(np) = area * ( dot_product ( Stress, Prim(nu:nw) ) + &
-                 kappa * dot_product ( Gradient(np,:), normal ) + DiffHFlux * rho )
+                 kappa * dot_product ( Gradient(np,:), normal ) ) + DiffHFlux
 
       ! Turbulence variables diffusive flux
       if (RANS) then
@@ -826,24 +831,28 @@ contains
         Stress = Stress_Vector_Std ( Gvel, normal, mil, mie, prim(nt:nprim) )
       end if
 
-      DiffHFlux = 0.0d0
       Flux = 0.0d0
 
       do s = 1, nsc
         DmGradYi  = Dm(s) * dot_product ( Gradient(s,:), normal )     ! Dm * dyi/dn
         Flux(s) = rho * area * DmGradYi                               ! rho * Dm *dyi/dn * Area
-        hh1 = h_tab ( Tint(1), s )
-        hh2 = h_tab ( Tint(2), s )
-        hh  = hh1 + Tdiff * ( hh2 - hh1 )
-        DiffHFlux = DiffHFlux + DmGradYi * hh
       enddo
 
       Flux(1:nsc) = Flux(1:nsc) - sum(Flux(1:nsc))*Prim(1:nsc)/rho
 
+      ! Enthalpy carried by the corrected mass fluxes (area included), as Compute_Diffusive_Flux (MOSE_open f5430c8)
+      DiffHFlux = 0.0d0
+      do s = 1, nsc
+        hh1 = h_tab ( Tint(1), s )
+        hh2 = h_tab ( Tint(2), s )
+        hh  = hh1 + Tdiff * ( hh2 - hh1 )
+        DiffHFlux = DiffHFlux + Flux(s) * hh
+      enddo
+
       Flux(nu:nw) = area * Stress
 
       Flux(np) = area * ( dot_product ( Stress, Prim(nu:nw) ) + &
-                 kappa * dot_product ( Gradient(np,:), normal ) + DiffHFlux * rho )
+                 kappa * dot_product ( Gradient(np,:), normal ) ) + DiffHFlux
 
       if (RANS) then
         if (eddy_dev == 2) then

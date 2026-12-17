@@ -58,10 +58,12 @@
       end do
       end do
       abs_Eij = Sqrt ( 2d0 * S2 )
-      rstar  = rc1_f(WR(i,j,k))
+      ! rc1 is 2 r*/(1 + r*) (RC_Terms_Blk); where strain and vorticity both vanish rc2 is zero, and so is rtilde
+      rc1    = rc1_f(WR(i,j,k))
       D2     = 0.5d0*(abs_Eij**2 + Om**2)
-      rtilde = rc2_f(WR(i,j,k)) / D2**2
-      fr1    = (1.d0 + cr1)*(2.d0*rstar/(1.d0 + rstar))*(1.d0 - cr3*atan(cr2*rtilde)) - cr1
+      rtilde = 0d0
+      if ( D2 > 0d0 ) rtilde = rc2_f(WR(i,j,k)) / D2**2
+      fr1    = (1.d0 + cr1)*rc1*(1.d0 - cr3*atan(cr2*rtilde)) - cr1
       Production = fr1 * cb1 * Stilde * nit
 #else
       if ( sar ) then
@@ -90,7 +92,19 @@
         Gradnit(c) = Gn(1)*Metric(1,c,i,j,k) + Gn(2)*Metric(2,c,i,j,k) + Gn(3)*Metric(3,c,i,j,k)
       end do
       Gradnit2  = Gradnit(1)**2 + Gradnit(2)**2 + Gradnit(3)**2
-      Diffusion = cb2 / sigma * Gradnit2   ! non-conservative diffusion term
+      ! density gradient, the same differences of the sums of the species densities (MOSE_open 1.0.0 Lib_Spalart, 03741b5)
+      Gn(1) = ( sum_ip - sum_im ) * 0.5d0
+      Gn(2) = ( sum_jp - sum_jm ) * 0.5d0
+      Gn(3) = ( sum_kp - sum_km ) * 0.5d0
+      do c = 1, 3
+        Gradrho_(c) = Gn(1)*Metric(1,c,i,j,k) + Gn(2)*Metric(2,c,i,j,k) + Gn(3)*Metric(3,c,i,j,k)
+      end do
+      ! the diffusion terms outside the flux div((mu + rho nu~) grad nu~)/sigma: the cb2 term and, with variable density,
+      ! -(nu + nu~) grad rho . grad nu~ / sigma (Allmaras, Johnson, Spalart, ICCFD7-1902, 2012, eq. 9); the source below
+      ! is multiplied by rho, so the second term enters divided by rho
+      Diffusion = cb2 / sigma * Gradnit2 &
+                - ( mil / rho + nit ) * ( Gradrho_(1)*Gradnit(1) + Gradrho_(2)*Gradnit(2) + Gradrho_(3)*Gradnit(3) ) &
+                  / ( sigma * rho )
 
       ! Destruction
       r_Fun = nit / ( Stilde * cK_sq * dist**2 )
@@ -112,6 +126,10 @@
       Source = rho * ( Production + Diffusion - Destruction ) * Volume(i,j,k)
       if (pimp) then   ! Patankar treatment of the destruction term (MOSE_open Lib_Spalart), box sweep only
         fnu_ = 1d0 / ( 1d0 + dtl(i,j,k) * 2d0 * cw1 * fw * nit / dist**2 )
+        ! Point-implicit factor of steady runs (MOSE_open 1.0.0, 2cc7bc9): it multiplies the whole increment of its row, the
+        ! fluxes already in R_flat here and the source below, so the steady state does not depend on the step (Yee and Shinn,
+        ! NASA TM-89415, eq. 3.1; Pulliam, AIAA 93-3360, eq. 8).
+        R_flat(WR(i,j,k), nt) = R_flat(WR(i,j,k), nt) * fnu_
         Source = Source * fnu_
       end if
       R_flat(WR(i,j,k), nt) = R_flat(WR(i,j,k), nt) - Source

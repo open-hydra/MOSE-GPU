@@ -125,7 +125,7 @@ contains
     integer      :: i, j, k, a, c
     real(kind=8) :: rho, mil, nit, chi, dist, Gtmp(3,3), Gradvel(3,3), vort(3), Om
     real(kind=8) :: fv1_, fv2_, Sbar, Stilde, Sij(3,3), S2, abs_Eij, Production
-    real(kind=8) :: Gn(3), Gradnit(3), Gradnit2, Diffusion, r_Fun, g_Fun, fw, Destruction, Source
+    real(kind=8) :: Gn(3), Gradnit(3), Gradnit2, Diffusion, r_Fun, g_Fun, fw, Destruction, Source, Gradrho_(3)
     real(kind=8) :: sum_im, sum_ip, sum_jm, sum_jp, sum_km, sum_kp
     integer :: nb1_, nb2_, nb3_
     real(kind=8) :: ov1_, ov2_, ov3_
@@ -136,7 +136,7 @@ contains
     !$acc data copy(Res) copyin(Metric, Volume, WDist, rho_c, mil_c, dtl)
     !$acc parallel loop collapse(3) gang vector &
     !$acc&  present(P_flat, R_flat, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
-    !$acc&  private(Gtmp, Gradvel, vort, Sij, Gn, Gradnit)
+    !$acc&  private(Gtmp, Gradvel, vort, Sij, Gn, Gradnit, Gradrho_)
     do k = 1, n(3)
     do j = 1, n(2)
     do i = 1, n(1)
@@ -178,7 +178,7 @@ contains
     integer      :: i, j, k, a, c
     real(kind=8) :: rho, mil, nit, chi, dist, Gtmp(3,3), Gradvel(3,3), vort(3), Om
     real(kind=8) :: fv1_, fv2_, Sbar, Stilde, Sij(3,3), S2, abs_Eij, Production
-    real(kind=8) :: Gn(3), Gradnit(3), Gradnit2, Diffusion, r_Fun, g_Fun, fw, Destruction, Source
+    real(kind=8) :: Gn(3), Gradnit(3), Gradnit2, Diffusion, r_Fun, g_Fun, fw, Destruction, Source, Gradrho_(3)
     real(kind=8) :: sum_im, sum_ip, sum_jm, sum_jp, sum_km, sum_kp
     integer :: nb1_, nb2_, nb3_
     real(kind=8) :: ov1_, ov2_, ov3_
@@ -189,7 +189,7 @@ contains
     !$acc data copy(Res) copyin(Metric, Volume, WDist, rho_c, mil_c, dtl)
     !$acc parallel loop collapse(3) gang vector &
     !$acc&  present(P_flat, R_flat, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f, Rg_c_f) &
-    !$acc&  private(Gtmp, Gradvel, vort, Sij, Gn, Gradnit, rhoi_)
+    !$acc&  private(Gtmp, Gradvel, vort, Sij, Gn, Gradnit, rhoi_, Gradrho_)
     do k = 1, n(3)
     do j = 1, n(2)
     do i = 1, n(1)
@@ -228,11 +228,11 @@ contains
     logical, intent(in) :: rotating_frame
     real(kind=8), intent(in) :: omega_vec(3)
     ! Local (per cell, fixed-size)
-    real(kind=8) :: rstar, D2, rtilde, fr1   ! SA-RC (Spalart & Shur 1997)
+    real(kind=8) :: rc1, D2, rtilde, fr1   ! SA-RC (Spalart & Shur 1997)
     integer      :: i, j, k, a, c
     real(kind=8) :: rho, mil, nit, chi, dist, Gtmp(3,3), Gradvel(3,3), vort(3), Om
     real(kind=8) :: fv1_, fv2_, Sbar, Stilde, Sij(3,3), S2, abs_Eij, Production
-    real(kind=8) :: Gn(3), Gradnit(3), Gradnit2, Diffusion, r_Fun, g_Fun, fw, Destruction, Source
+    real(kind=8) :: Gn(3), Gradnit(3), Gradnit2, Diffusion, r_Fun, g_Fun, fw, Destruction, Source, Gradrho_(3)
     real(kind=8) :: sum_im, sum_ip, sum_jm, sum_jp, sum_km, sum_kp
     integer :: nb1_, nb2_, nb3_
     real(kind=8) :: ov1_, ov2_, ov3_
@@ -243,7 +243,7 @@ contains
     !$acc data copy(Res) copyin(Metric, Volume, WDist, rho_c, mil_c, dtl)
     !$acc parallel loop collapse(3) gang vector &
     !$acc&  present(P_flat, R_flat, gv_f, rc1_f, rc2_f, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
-    !$acc&  private(Gtmp, Gradvel, vort, Sij, Gn, Gradnit)
+    !$acc&  private(Gtmp, Gradvel, vort, Sij, Gn, Gradnit, Gradrho_)
     do k = 1, n(3)
     do j = 1, n(2)
     do i = 1, n(1)
@@ -292,10 +292,11 @@ contains
   end function func
 
 
-  !> Compressibility correction Paciorri-Sabetta https://doi.org/10.2514/2.3967 (MOSE_open Lib_Spalart
-  !> Compressibility_Correction, the sound speed computed by the caller): Production times f_cor1 f_cor2 of the
-  !> turbulent Mach number. The iteration is MOSE_open's (secant derivative, |step| < tolerance = 1d-2); on the device it
-  !> stops after 1000 steps as well, where MOSE_open has no cap (a cell that does not converge would hang the kernel).
+  !> Compressibility correction Paciorri-Sabetta https://doi.org/10.2514/2.3967 (MOSE_open 1.0.0 Lib_Spalart
+  !> Compressibility_Correction, 41df653; the sound speed computed by the caller): Production times f1 f2 (eqs. 5, 6, 10)
+  !> of the local convective Mach number Mc, from Mc^2 f2(Mc) = nu_t |omega| / (4 tau_i a^2), tau_i = 0.01 (eq. 12:
+  !> 25 nu_t |omega| / a^2). Newton on c^2 f2(c) - staux from c = 1, derivative by central differences, |step| <
+  !> tolerance = 1d-2, at most 100 steps as MOSE_open (c^2 f2(c) grows with c: one root; the cap guards a zero step).
   subroutine SA_Compressibility_Correction ( nit, chi, sound, om, prod )
     !$acc routine seq
     implicit none
@@ -307,10 +308,10 @@ contains
     real(R8) :: aux_num, aux_den, c_plus, c_minus, res, f_cor1, f_cor2, f_cor
 
     c_mach = 1.d0
-    staux = 25.d0*(om*nit*fv1(chi))/sound
+    staux = 25.d0*(om*nit*fv1(chi))/sound**2
     err = 1.d0
     it = 0
-    do while ( err > tolerance .and. it < 1000 )
+    do while ( err > tolerance .and. it < 100 )
       deltamach = .1d0*c_mach
       aux_num = func(c_mach,staux)*2.*deltamach
       c_plus = c_mach+deltamach

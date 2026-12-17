@@ -125,16 +125,19 @@
     do s = 1, nsc
       DmGY = Dm(s)*(Grad(s,1)*nrm(1) + Grad(s,2)*nrm(2) + Grad(s,3)*nrm(3))
       Flx(s) = drho*area*DmGY
-      hh1 = h_tab_d(Ti, s); hh2 = h_tab_d(Ti+1, s)
-      hh  = hh1 + Tdf*(hh2 - hh1)
-      DiffH = DiffH + DmGY*hh
     end do
     sflx = 0d0
     do s = 1, nsc; sflx = sflx + Flx(s); end do
     do s = 1, nsc; Flx(s) = Flx(s) - sflx*Primf(s)/drho; end do
+    ! the enthalpy carried by the corrected mass fluxes (area included), as MOSE_open f5430c8 (Lib_Diffusive.f90)
+    do s = 1, nsc
+      hh1 = h_tab_d(Ti, s); hh2 = h_tab_d(Ti+1, s)
+      hh  = hh1 + Tdf*(hh2 - hh1)
+      DiffH = DiffH + Flx(s)*hh
+    end do
     Flx(nu) = area*Strs(1); Flx(nv) = area*Strs(2); Flx(nw) = area*Strs(3)
     Flx(np) = area*( (Strs(1)*Primf(nu) + Strs(2)*Primf(nv) + Strs(3)*Primf(nw)) &
-            + kappaf*(Grad(np,1)*nrm(1) + Grad(np,2)*nrm(2) + Grad(np,3)*nrm(3)) + DiffH*drho )
+            + kappaf*(Grad(np,1)*nrm(1) + Grad(np,2)*nrm(2) + Grad(np,3)*nrm(3)) ) + DiffH
     ! RANS diffusive flux: SA (Spalart_RANS_Diffusive_Flux), Wilcox2006 (Wilcox2006_RANS_Diffusive_Flux: rho k / omega
     ! with the unlimited omega) or SST (mit == mie, same inputs; F1 + sigma blending)
     if (RANS .and. eddy_dev == 2) then

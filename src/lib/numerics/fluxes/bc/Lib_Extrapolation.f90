@@ -22,6 +22,9 @@ module MOSE_Lib_Extrapolation
   !> [MOSE-scheme], read by IO_Ini into wall_ghost_key and resolved once at the first ghost fill. cubic (default) is what MOSE_open
   !> does (Lib_Ghost case default, Ghost_Extrapolate); auto = mirror when the case has a viscous wall record (MOSE_open 301-309 =
   !> internal types 5 6 8 9 10 12 13), cubic otherwise -- the GPU default before 2026-10-16 (doc/THOR_BC_WALL_IS_SYMMETRY.md).
+  !> wall-value (mode 3; the default of the MOSE_open dialect since the port of 601cef9, IO_Ini_Open): MOSE_open 1.0.0 Ghost_Wall,
+  !> one fill of the walls and of the 400 faces read by every flux and by the turbulence sources (Ghost_Wall_Value);
+  !> extrapolation-ghost and rans-wall-ghost then do not act.
   character(len=16), save :: wall_ghost_key = 'cubic'
   integer, save :: wall_ghost_mode = 0
   logical, save :: wgm_checked = .false.
@@ -93,6 +96,9 @@ contains
     type(MOSE_domain_type), intent(inout) :: domain
     integer :: b
     integer :: boff, pim, pjm
+    ! wall-ghost = wall-value (MOSE_open 1.0.0, 601cef9): one set of wall ghosts, written by the fill (Ghost_Wall_Value),
+    ! read by the fluxes and by the turbulence sources alike: no second set here
+    if ( wall_ghost_mode == 3 ) return
     ! a level on the record lists: the records of every block with cells of the level in one launch (and one for the RANS copy)
     if ( mr_rec_on() ) then
       if ( mrgl(obj_mr%lcur)%np > 0 ) &
@@ -643,9 +649,195 @@ contains
     end do
   end subroutine Ghost_Extrapolate
 
+  !> q_1 + psi (q_1 - q_2) on the first ghost layer and q_1 + 2 psi_2 (q_1 - q_2) on the second, with psi <= sx and
+  !> psi_2 <= psi the largest values that keep the ghost value within [q_1/2, 2 q_1] (with the sign of q_1; a zero q_1 is
+  !> copied). cut: the bound acted on the first layer. MOSE_open Lib_Ghost Bounded_Extrapolation (601cef9), line by line.
+  subroutine Bounded_Extrapolation ( q1, q2, sx, g1, g2, cut )
+    !$acc routine seq
+    implicit none
+    real(R8), intent(in)  :: q1, q2, sx
+    real(R8), intent(out) :: g1, g2
+    logical,  intent(out) :: cut
+    real(R8) :: d, b
+    d = q1 - q2
+    b = huge(1d0)
+    if ( q1 * d > 0d0 ) then
+      b = q1 / d                    ! away from zero: |g| <= 2 |q1|
+    elseif ( q1 * d < 0d0 ) then
+      b = -0.5d0 * q1 / d           ! towards zero: |g| >= |q1|/2
+    elseif ( abs(d) > 0d0 ) then
+      b = 0d0                       ! q1 = 0
+    end if
+    g1 = q1 + min ( sx, b ) * d
+    g2 = q1 + 2d0 * min ( sx, 0.5d0 * b ) * d
+    cut = b < sx
+  end subroutine Bounded_Extrapolation
+
+  !> Ghost cells of a wall or of an extrapolation face (400 = 11), both layers, on w: MOSE_open 1.0.0 Lib_Ghost Ghost_Wall
+  !> (601cef9; docs/theory/numerics.md of MOSE_open, "Ghost cells of walls and 400 faces"), wall-ghost = wall-value.
+  !> Y_s, p, T, u and the specific turbulence variables phi = P/rho are extrapolated from the boundary cell (1) and the next
+  !> one along the face direction (2; the cell itself with one cell): q_1 + psi (q_1 - q_2), psi <= sx = l0/l1 (bc_sx), cut
+  !> to keep each species, p, T and phi within [q_1/2, 2 q_1] (the composition normalised after the cut), u not cut. In a
+  !> viscous run a quantity with a wall value q_w takes 2 q_w - q_l instead: the velocity of the walls 301, 302, 103 (5, 6,
+  !> 1000; zero: the GPU has no moving or stationary-frame wall), the temperature of a 302 wall (6),
+  !> max(2 T_w - T_l, T_w/2), and with RANS the turbulence variables, from the wall values of the model at the wall state
+  !> of the wall routines: 302, p of the cell at T_w (mu at T_w); the others as an adiabatic 301, the state of the cell
+  !> (the GPU has no heat flux q_w on the device: q_w = 0, dT = 0). SA: nu~_w = 0 (no roughness on the GPU); SST and
+  !> Wilcox: k_w = 0, rho omega_w = omega_wall_c mu / yn^2. The ghost density follows, rho = p / (R(Y) T). The legacy walls
+  !> 8, 9, 10, 12, 13 (no MOSE_open counterpart) take the rule of MOSE_open's other walls (503-506): wall values for the
+  !> turbulence only. In an inviscid run, and on 400 faces, everything is extrapolated. The counts of the cut and of the
+  !> T_w/2 floor (the end-of-run line of MOSE_open) are not kept on the GPU.
+  subroutine Ghost_Wall_Value ( w, ncw, boff, pi, pj, n1, n2, n3, Im, Jm, Km, Fm, typ, Tw, sx, yn_c, wq )
+    !$acc routine seq
+    use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, co_k_mi_lam_Wilke_dev
+    use MOSE_Lib_RANS, only: eddy_dev
+    implicit none
+    integer,  intent(in)    :: ncw, boff, pi, pj, n1, n2, n3, Im, Jm, Km, Fm, typ
+    real(R8), intent(inout) :: w(ncw, nprim)
+    real(R8), intent(in)    :: Tw, sx, yn_c   ! Tw: T_w of a 302, q_w of a 301 (positive into the fluid)
+    real(R8), intent(in)    :: wq             ! a 301: M(Dir,:) . n of the cell (Wall_State_Heat)
+    integer  :: dir, ndim, i2, j2, k2, l, s, ig, jg, kg, Tint(2)
+    real(R8) :: rho1, rho2, Rg1, Rg2, T1, T2, p1, p2, pG1, pG2, TG1, TG2, sY1, sY2, RG1, RG2, rhoG1, rhoG2
+    real(R8) :: Y1(NPRIM_DEV), Y2(NPRIM_DEV), YG1(NPRIM_DEV), YG2(NPRIM_DEV), spw(NPRIM_DEV)
+    real(R8) :: u1(3), u2(3), uG1(3), uG2(3), ph1(NPRIM_DEV), ph2(NPRIM_DEV), phG1(NPRIM_DEV), phG2(NPRIM_DEV)
+    real(R8) :: rho_w, mil, kl, Tdiff, phiw_om, Twl
+    logical  :: wall, cutq
+    dir = (Fm + 1)/2
+    ndim = n1
+    if (dir == 2) ndim = n2
+    if (dir == 3) ndim = n3
+    wall = VISC .and. ( typ == 5 .or. typ == 6 .or. typ == 1000 .or. typ == 8 .or. typ == 9 .or. typ == 10 &
+                        .or. typ == 12 .or. typ == 13 )
+    ! the boundary cell (1) and the next one along the direction of the face (2; the cell itself with one cell)
+    i2 = Im; j2 = Jm; k2 = Km
+    if ( ndim > 1 ) then
+      i2 = Im + guide(Fm,1); j2 = Jm + guide(Fm,2); k2 = Km + guide(Fm,3)
+    end if
+    do s = 1, nsc
+      Y1(s) = WGCELL(s,Im,Jm,Km)
+      Y2(s) = WGCELL(s,i2,j2,k2)
+    end do
+    call co_rotot_Rtot_dev ( Y1(1:nsc), rho1, Rg1 )
+    call co_rotot_Rtot_dev ( Y2(1:nsc), rho2, Rg2 )
+    p1 = WGCELL(np,Im,Jm,Km); p2 = WGCELL(np,i2,j2,k2)
+    T1 = p1 / ( rho1 * Rg1 ); T2 = p2 / ( rho2 * Rg2 )
+    do s = 1, nsc
+      Y1(s) = Y1(s) / rho1
+      Y2(s) = Y2(s) / rho2
+    end do
+    u1(1) = WGCELL(nu,Im,Jm,Km); u1(2) = WGCELL(nv,Im,Jm,Km); u1(3) = WGCELL(nw,Im,Jm,Km)
+    u2(1) = WGCELL(nu,i2,j2,k2); u2(2) = WGCELL(nv,i2,j2,k2); u2(3) = WGCELL(nw,i2,j2,k2)
+    do s = 1, nprim - np
+      ph1(s) = WGCELL(np+s,Im,Jm,Km) / rho1
+      ph2(s) = WGCELL(np+s,i2,j2,k2) / rho2
+    end do
+
+    ! species (each cut, then the composition normalised) and pressure
+    sY1 = 0d0; sY2 = 0d0
+    do s = 1, nsc
+      call Bounded_Extrapolation ( Y1(s), Y2(s), sx, YG1(s), YG2(s), cutq )
+      sY1 = sY1 + YG1(s); sY2 = sY2 + YG2(s)
+    end do
+    do s = 1, nsc
+      YG1(s) = YG1(s) / sY1
+      YG2(s) = YG2(s) / sY2
+    end do
+    call Bounded_Extrapolation ( p1, p2, sx, pG1, pG2, cutq )
+
+    ! temperature
+    if ( wall .and. typ == 6 ) then
+      TG1 = max ( 2d0 * Tw - T1, 0.5d0 * Tw )
+      TG2 = max ( 2d0 * Tw - T2, 0.5d0 * Tw )
+    else
+      call Bounded_Extrapolation ( T1, T2, sx, TG1, TG2, cutq )
+    end if
+
+    ! velocity
+    if ( wall .and. ( typ == 5 .or. typ == 6 .or. typ == 1000 ) ) then
+      do s = 1, 3
+        uG1(s) = - u1(s)
+        uG2(s) = - u2(s)
+      end do
+    else
+      do s = 1, 3
+        uG1(s) = u1(s) + sx * ( u1(s) - u2(s) )
+        uG2(s) = u1(s) + 2d0 * sx * ( u1(s) - u2(s) )
+      end do
+    end if
+
+    ! turbulence (and any other scalar): the wall values of the model, or extrapolated
+    if ( wall .and. RANS ) then
+      if ( typ == 6 ) then
+        ! the wall state of BC_Wall_Temperature (Wall_State_Temperature): p of the cell at T_w, the composition of the
+        ! cell, mu at T_w with the partial densities at the wall
+        rho_w = p1 / ( Rg1 * Tw )
+        do s = 1, nsc
+          spw(s) = WGCELL(s,Im,Jm,Km) * rho_w / rho1
+        end do
+        Tint(1) = int(Tw); Tint(2) = Tint(1) + 1; Tdiff = Tw - Tint(1)
+        call co_k_mi_lam_Wilke_dev ( spw(1:nsc), rho_w, Tint, Tdiff, mil, kl )
+      else
+        ! the wall state of BC_Wall_Heat (Wall_State_Heat) with q_w = 0: mu of the cell at its temperature, T_wall = T_1,
+        ! rho_w = p / (R T_wall)
+        do s = 1, nsc
+          spw(s) = WGCELL(s,Im,Jm,Km)
+        end do
+        Tint(1) = int(T1); Tint(2) = Tint(1) + 1; Tdiff = T1 - Tint(1)
+        call co_k_mi_lam_Wilke_dev ( spw(1:nsc), rho1, Tint, Tdiff, mil, kl )
+        ! a 301 with q_w /= 0 (MOSE_open 0a40033, Wall_State_Heat): the wall hotter than the cell when it heats the fluid,
+        ! T_wall = T_1 - dT, dT = -q_w / (2 k M(Dir,:) . n); q_w = 0, the adiabatic wall, T_wall = T_1
+        Twl = T1
+        if ( typ == 5 .and. Tw /= 0d0 ) Twl = T1 - ( - Tw / ( 2d0 * kl * wq ) )
+        rho_w = p1 / ( Rg1 * Twl )
+      end if
+      do s = 1, nprim - np
+        phG1(s) = - ph1(s)                       ! wall value zero: nu~ (SA), k (SST, Wilcox)
+        phG2(s) = - ph2(s)
+      end do
+      if ( eddy_dev /= 2 ) then                  ! k-omega: omega_w = omega_wall_c mu / (rho_w yn^2)
+        phiw_om = omega_wall_c(1) * mil / ( yn_c * yn_c ) / rho_w
+        phG1(nt+1-np) = 2d0 * phiw_om - ph1(nt+1-np)
+        phG2(nt+1-np) = 2d0 * phiw_om - ph2(nt+1-np)
+      end if
+    else
+      do s = 1, nprim - np
+        call Bounded_Extrapolation ( ph1(s), ph2(s), sx, phG1(s), phG2(s), cutq )
+      end do
+    end if
+
+    ! ghost state of the two layers
+    call co_rotot_Rtot_dev ( YG1(1:nsc), sY1, RG1 )
+    call co_rotot_Rtot_dev ( YG2(1:nsc), sY2, RG2 )
+    rhoG1 = pG1 / ( RG1 * TG1 )
+    rhoG2 = pG2 / ( RG2 * TG2 )
+    do l = 1, 2
+      ig = Im - l*guide(Fm,1); jg = Jm - l*guide(Fm,2); kg = Km - l*guide(Fm,3)
+      if ( l == 1 ) then
+        do s = 1, nsc
+          WGCELL(s,ig,jg,kg) = YG1(s) * rhoG1
+        end do
+        WGCELL(nu,ig,jg,kg) = uG1(1); WGCELL(nv,ig,jg,kg) = uG1(2); WGCELL(nw,ig,jg,kg) = uG1(3)
+        WGCELL(np,ig,jg,kg) = pG1
+        do s = 1, nprim - np
+          WGCELL(np+s,ig,jg,kg) = phG1(s) * rhoG1
+        end do
+      else
+        do s = 1, nsc
+          WGCELL(s,ig,jg,kg) = YG2(s) * rhoG2
+        end do
+        WGCELL(nu,ig,jg,kg) = uG2(1); WGCELL(nv,ig,jg,kg) = uG2(2); WGCELL(nw,ig,jg,kg) = uG2(3)
+        WGCELL(np,ig,jg,kg) = pG2
+        do s = 1, nprim - np
+          WGCELL(np+s,ig,jg,kg) = phG2(s) * rhoG2
+        end do
+      end if
+    end do
+  end subroutine Ghost_Wall_Value
+
   !> Per-block physical ghost fill on w (symmetry/extrap), twin of Fill_Ghost_Cell_blk_acc.
   subroutine Fill_Ghost_Cell_blk ( w, ncw, boff, pi, pj, fm1, fm2, fm3, n, &
-                                     bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, lo, hi, async_q, wgm, ndir_l, delthe )
+                                     bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, lo, hi, async_q, wgm, ndir_l, delthe, &
+                                     bc_tw, bc_sx, bc_yn, bc_wq )
     use openacc, only: acc_async_sync
     implicit none
     integer,  intent(in)    :: ncw, boff, pi, pj, n(3), nbnd, lo, hi
@@ -655,9 +847,11 @@ contains
     real(R8), intent(in)    :: fm3(4, n(1), n(2), 0:n(3))
     integer,  intent(in)    :: bc_bi(nbnd), bc_bj(nbnd), bc_bk(nbnd), bc_bf(nbnd), bc_typ(nbnd)
     integer,  intent(in), optional :: async_q
-    integer,  intent(in) :: wgm   ! wall ghost mode: 0 cubic, 1 mirror, 2 zero-gradient
+    integer,  intent(in) :: wgm   ! wall ghost mode: 0 cubic, 1 mirror, 2 zero-gradient, 3 wall-value (MOSE_open 1.0.0)
     integer,  intent(in) :: ndir_l   ! number of computational directions (2: wedge faces are k-faces)
     real(R8), intent(in) :: delthe   ! the wedge angle of the rotational periodic faces
+    real(R8), intent(in) :: bc_tw(nbnd), bc_sx(nbnd), bc_yn(nbnd)   ! wall-value: T_w (q_w of a 301), sx, wall distance of the cell
+    real(R8), intent(in) :: bc_wq(nbnd)                              ! wall-value: M(Dir,:) . n of a 301
     integer  :: idx, Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, q
     real(R8) :: normal(3)
     ! Dims as scalars -- a dummy array referenced inside the acc region
@@ -669,7 +863,7 @@ contains
     q = acc_async_sync
     if (present(async_q)) q = async_q
 
-    !$acc parallel loop gang vector async(q) present(w, fm1, fm2, fm3, bc_bi, bc_bj, bc_bk, bc_bf, bc_typ) &
+    !$acc parallel loop gang vector async(q) present(w, fm1, fm2, fm3, bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, bc_tw, bc_sx, bc_yn, bc_wq) &
     !$acc&   private(Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, normal)
     do idx = lo, hi
       Im = bc_bi(idx); Jm = bc_bj(idx); Km = bc_bk(idx); Fm = bc_bf(idx)
@@ -693,17 +887,33 @@ contains
           call Ghost_Symmetry ( w, ncw, boff, pi, pj, normal, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
         case (2)   ! rotational periodic (MOSE_open 200): v and w rotated by +/- delthe, as Lib_Ghost Ghost_Axysimmetry
           call Ghost_Axysimmetry ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep, ndir_l, delthe )
-        case (0, 4, 11, 22, 24)   ! 24 = MOSE_open 406 outlet: zero-gradient ghost, as MOSE_open case(0,401:407,420)
+        case (0, 4, 22, 24)   ! 24 = MOSE_open 406 outlet: zero-gradient ghost, as MOSE_open case(0,401:407,420)
           ! type 0 = degenerate 2D k-face (host Fill_Ghost_Cell case(0,...)): zero-gradient.
           call Ghost_ZG_Extrapolate ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
+        case (25)   ! MOSE_open 408: Lib_Ghost case default, the cubic extrapolation
+          call Ghost_Extrapolate ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
+        case (11)   ! 400: wall-value as MOSE_open 1.0.0 Ghost_Wall; otherwise zero-gradient (then the cubic pass, if on)
+          if (wgm == 3) then
+            call Ghost_Wall_Value ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, bc_typ(idx), &
+                                    bc_tw(idx), bc_sx(idx), bc_yn(idx), bc_wq(idx) )
+          else
+            call Ghost_ZG_Extrapolate ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
+          end if
         case (5, 6, 8, 9, 10, 12, 13, 1000, 1001)
+          if (wgm == 3) then   ! MOSE_open 1.0.0: Ghost_Wall on the walls, the cubic default on the manifold (501)
+            if (bc_typ(idx) == 1001) then
+              call Ghost_Extrapolate ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
+            else
+              call Ghost_Wall_Value ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, bc_typ(idx), &
+                                      bc_tw(idx), bc_sx(idx), bc_yn(idx), bc_wq(idx) )
+            end if
           ! Wall + manifold(1001): host Fill_Ghost_Cell `case default` -> 2nd-order
           ! extrapolation (the no-slip Extrapolate_Wall reflection is RANS-only). Match it
           ! on the w-halo so the near-boundary reconstruction reads the same ghost as the host.
           ! MOSE_WALL_GHOST: 0 cubic (default, bit-identical), 1 mirror (symmetry reflection),
           ! 2 zero-gradient -- the cubic fill has gain 7 on wall-normal odd-even modes
           ! (doc/THOR_BC_WALL_IS_SYMMETRY.md, the viscous-faceplate blow-up).
-          if (wgm == 1) then
+          else if (wgm == 1) then
           Fi = Im; Fj = Jm; Fk = Km
           select case (dir)
             case (1)
@@ -734,7 +944,7 @@ contains
   !> tables (dboff, dpi, dpj), its dimensions from mr_dn, the face normal gathered by the list from fm<dir> --, then the
   !> cubic extrapolation of the 400 faces over the same records (Fill_Ghost_Cubic_Extrapolation_blk).
   subroutine Fill_Ghost_Cell_list ( w, ncw, pr, pb, pn, np_, bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, wgm, ndir_l, delthe, &
-                                    cubic, q )
+                                    cubic, q, bc_tw, bc_sx, bc_yn, bc_wq )
     use MOSE_Field_m, only: dboff, dpi, dpj
     use MOSE_Lib_Multirate_Base, only: mr_dn
     implicit none
@@ -745,11 +955,13 @@ contains
     integer,  intent(in)    :: bc_bi(nbnd), bc_bj(nbnd), bc_bk(nbnd), bc_bf(nbnd), bc_typ(nbnd)
     logical,  intent(in)    :: cubic
     integer,  intent(in)    :: q
+    real(R8), intent(in)    :: bc_tw(nbnd), bc_sx(nbnd), bc_yn(nbnd)   ! wall-value (wgm = 3): T_w (q_w of a 301), sx, wall distance
+    real(R8), intent(in)    :: bc_wq(nbnd)                              ! wall-value: M(Dir,:) . n of a 301
     integer  :: e, idx, b, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, dir, modfm, gstep
     real(R8) :: normal(3)
     if (np_ == 0) return
-    !$acc parallel loop gang vector async(q) present(w, pr, pb, pn, bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, dboff, dpi, dpj, mr_dn) &
-    !$acc&   private(idx, b, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, dir, modfm, gstep, normal)
+    !$acc parallel loop gang vector async(q) present(w, pr, pb, pn, bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, dboff, dpi, dpj, mr_dn, &
+    !$acc&   bc_tw, bc_sx, bc_yn, bc_wq) private(idx, b, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, dir, modfm, gstep, normal)
     do e = 1, np_
       idx = pr(e); b = pb(e)
       boff = dboff(b); pi = dpi(b); pj = dpj(b); nb1_ = mr_dn(1,b); nb2_ = mr_dn(2,b); nb3_ = mr_dn(3,b)
@@ -763,10 +975,26 @@ contains
           call Ghost_Symmetry ( w, ncw, boff, pi, pj, normal, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
         case (2)
           call Ghost_Axysimmetry ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep, ndir_l, delthe )
-        case (0, 4, 11, 22, 24)
+        case (0, 4, 22, 24)
           call Ghost_ZG_Extrapolate ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
+        case (25)
+          call Ghost_Extrapolate ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
+        case (11)
+          if (wgm == 3) then
+            call Ghost_Wall_Value ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, bc_typ(idx), &
+                                    bc_tw(idx), bc_sx(idx), bc_yn(idx), bc_wq(idx) )
+          else
+            call Ghost_ZG_Extrapolate ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
+          end if
         case (5, 6, 8, 9, 10, 12, 13, 1000, 1001)
-          if (wgm == 1) then
+          if (wgm == 3) then
+            if (bc_typ(idx) == 1001) then
+              call Ghost_Extrapolate ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
+            else
+              call Ghost_Wall_Value ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, bc_typ(idx), &
+                                      bc_tw(idx), bc_sx(idx), bc_yn(idx), bc_wq(idx) )
+            end if
+          else if (wgm == 1) then
             call Ghost_Symmetry ( w, ncw, boff, pi, pj, normal, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
           else if (wgm == 2) then
             call Ghost_ZG_Extrapolate ( w, ncw, boff, pi, pj, nb1_, nb2_, nb3_, Im, Jm, Km, dir, gstep )
@@ -1361,12 +1589,15 @@ contains
       case ('mirror'); wall_ghost_mode = 1
       case ('zg');     wall_ghost_mode = 2
       case ('cubic');  wall_ghost_mode = 0
+      case ('wall-value'); wall_ghost_mode = 3
       case default
-        write(*,'(3A)') ' [BC] ERROR: wall-ghost = ', trim(key), ' in [MOSE-scheme] -- the values are auto, mirror, zg or cubic'
+        write(*,'(3A)') ' [BC] ERROR: wall-ghost = ', trim(key), &
+                        ' in [MOSE-scheme] -- the values are wall-value, auto, mirror, zg or cubic'
         error stop 'invalid wall-ghost value (see the [BC] ERROR line)'
     end select
     if (mpi_is_root) write(*,'(3A,I0,A,I0,2A)') ' [BC] wall-ghost ', trim(key), ' -> mode ', wall_ghost_mode, &
-      ' (0 cubic, 1 mirror, 2 zero-gradient); viscous wall records ', nvisc, ':', trim(census)
+      ' (0 cubic, 1 mirror, 2 zero-gradient, 3 wall-value of MOSE_open 1.0.0: walls and 400 faces, one fill); viscous wall records ', &
+      nvisc, ':', trim(census)
     wgm_checked = .true.
   end subroutine wall_ghost_mode_init
 
@@ -1411,7 +1642,9 @@ contains
     if ( lst ) then
       call Fill_Ghost_Cell_list ( P_flat, ncw, mrgl(l)%pr, mrgl(l)%pb, mrgl(l)%pn, mrgl(l)%np, &
                                   domain % bc_bi, domain % bc_bj, domain % bc_bk, domain % bc_bf, domain % bc_typ, &
-                                  domain % nbound, wall_ghost_mode, ndir, delthe, extrap_ghost_cubic, q )
+                                  domain % nbound, wall_ghost_mode, ndir, delthe, &
+                                  extrap_ghost_cubic .and. wall_ghost_mode /= 3, q, &
+                                  domain % bc_tw, domain % bc_sx, domain % bc_yn, domain % bc_wq )
     else
     do b = 1, domain % nb
       if (.not. is_local_block(b)) cycle
@@ -1422,8 +1655,9 @@ contains
                                    domain % blk(b) % fm1, domain % blk(b) % fm2, domain % blk(b) % fm3, &
                                    domain % blk(b) % dim, &
                                    domain % bc_bi, domain % bc_bj, domain % bc_bk, domain % bc_bf, domain % bc_typ, &
-                                   domain % nbound, domain % bc_blk_lo(b), domain % bc_blk_hi(b), q , wall_ghost_mode, ndir, delthe )
-      if ( extrap_ghost_cubic ) &   ! 400 faces: cubic extrapolation ghost of MOSE_open (a separate launch: the kernel above is untouched)
+                                   domain % nbound, domain % bc_blk_lo(b), domain % bc_blk_hi(b), q , wall_ghost_mode, ndir, delthe, &
+                                   domain % bc_tw, domain % bc_sx, domain % bc_yn, domain % bc_wq )
+      if ( extrap_ghost_cubic .and. wall_ghost_mode /= 3 ) &   ! 400 faces: cubic extrapolation ghost of MOSE_open (a separate launch: the kernel above is untouched)
       call Fill_Ghost_Cubic_Extrapolation_blk ( P_flat, ncw, boff, pi, pj, domain % blk(b) % dim, &
                                    domain % bc_bi, domain % bc_bj, domain % bc_bk, domain % bc_bf, domain % bc_typ, &
                                    domain % nbound, domain % bc_blk_lo(b), domain % bc_blk_hi(b), q )

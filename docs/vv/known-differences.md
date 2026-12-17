@@ -13,7 +13,7 @@ to MOSE `b29130b`.
 | | Item | Effect | Priority |
 |---|---|---|---|
 | 1 | ghost cells of extrapolation faces in a one-cell direction | thread-dependent results; NaN with HLLC+Chen | high |
-| 2 | inflow direction `normal` on faces without an x component | tangential inflow velocity up to 95 % of the normal one | high |
+| 2 | inflow direction `normal` on faces without an x component | tangential inflow velocity up to 95 % of the normal one; fixed in both codes | high |
 | 3 | `u2Roe` never assigned in LMRoe | results depend on undefined memory | high |
 | 4 | six entries of Ŝ never assigned in Wilcox 2006 | undefined values read in 3-D or in a rotating frame | medium |
 | 5 | reference velocity of the preconditioning left at zero in ghost cells | HLLC-PC uses zero at block connections | medium |
@@ -72,8 +72,10 @@ and E1, E2, which must be zero for an inflow along the normal, come out of order
 **Consequence.** An inflow `normal` on faces parallel to the x axis enters with a tangential velocity up to 95 % of the
 normal one, varying from face to face. MOSE-GPU has the same formula, so the two codes agree, and both are wrong.
 
-**Proposed fix.** Build the direction from the unit normal: for `normal`, the tangential components are zero, without
-going through the angles. To be fixed in both codes.
+**Fix.** MOSE builds the direction from the face normal since fc8beac and b8aef2f (10/12/2026), and the 405 since 80df4ec
+(26/10/2026). MOSE-GPU carries the same rules: the token `normal` is kept as `huge(1.0)`
+and the closures resolve it at every call. Both `normal`: the gas enters along the normal. One `normal`: that angle is
+the azimuth or the elevation of the normal. A direction parallel to the face gives the normal. Explicit 0, 0 is +x.
 
 ## 3. `u2Roe` never assigned in LMRoe
 

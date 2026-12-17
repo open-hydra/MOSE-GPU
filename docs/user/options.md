@@ -35,6 +35,7 @@ first step, with a message; `mose check` says it before the queue.
 | `point-implicit` | as in MOSE, default `true` |
 | `omega-wall-bc` | `practical`, `asymptotic` |
 | `sst-production` | `incompressible`, `compressible` |
+| `sst-dilatation-dissipation` | `none` (default), `wilcox`, `zeman` (Rumsey, NASA/TM-2009-215705, eqs. 40-43) |
 | `k-energy-coupling` | as in MOSE |
 | `Prt`, `Sct` | as in MOSE |
 | `schmidt` | a positive value: constant Schmidt number; `0` or absent with several species: mixture-averaged multicomponent diffusion |

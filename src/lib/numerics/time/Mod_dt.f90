@@ -19,13 +19,17 @@ contains
     use MOSE_Mod_Thermo_Cache, only: Refresh_Thermo_Cache_Block
     use MOSE_Mod_MPI, only: is_local_block, mpi_allreduce_min_r8, mpi_rank_
     use MOSE_IO_Table, only: vnn_diff   ! DIFF_MC A' (D7): [MOSE-parameters] vnn-diff, read with schmidt <= 0 only
-    use MOSE_Field_m, only: field_is_allocated, field_alloc, pack_P_to_flat, field_update_P_flat_device
+    use MOSE_Field_m, only: field_is_allocated, field_alloc, pack_P_to_flat, field_update_P_flat_device, wedge_centres_setup, &
+                            sa_stiffness_setup
     use MOSE_Mod_Thermo_Cache, only: Thermo_Cache_rrt_blk, Thermo_Cache_visc_blk
     use MOSE_Lib_Preconditioning, only: obj_prec, ur_f, Prec_Alloc, Update_Derived_Variables
     use MOSE_IO_RANS, only: obj_rans
     use MOSE_Mod_SST, only: beta_star, beta_1, beta_2
+    use MOSE_Mod_Wilcox2006, only: beta_star_w => beta_star, beta_0_w => beta_0
+    use MOSE_Mod_Spalart, only: cw1_sa => cw1, cw3_sa => cw3
     use MOSE_Lib_Multirate_Base, only: obj_mr
     use MOSE_Mod_Multirate_Partition, only: MR_Partition
+    use MOSE_Lib_Metrics, only: delthe
     implicit none
 
     type(MOSE_domain_type), intent(inout) :: domain
@@ -40,6 +44,7 @@ contains
     integer :: an_want, an_u, an_t, an_st, ii, jj, kk, an_n, an_m
     real(R8), allocatable :: an(:,:,:,:)
     character(len=64) :: an_fn
+    character(len=160) :: dt_lack
 
 
     dtglobal = domain % dtglobal
@@ -58,6 +63,7 @@ contains
     ! Fill_Ghost -> OOB in the Wilke int(T) dispatch). Caches/geometry use present_or data
     ! clauses inside the kernels so this works both pre- and post-residency.
     if (.not. field_is_allocated()) call field_alloc(domain)
+    call wedge_centres_setup ( domain, ndir == 2 .and. VISC .and. .not. ( delthe >= 0d0 .and. delthe <= 0d0 ) )
     ! ONE-TIME seed of the resident P_flat from the host IC P. Thereafter w is the
     ! device-resident truth (maintained by Newstate/chemistry); Compute_dt reads it -> no
     ! per-step P -> P_flat host pack (that pack was a per-step host transpose at THOR scale).
@@ -72,12 +78,30 @@ contains
     ! bound of their stiffness enters the step, SST only: max(beta*, 2 max(beta_1, beta_2)) omega (SST_Stiffness_Bound)
     stiffc = 0d0
     if ( config%dt_additive ) then
-      if ( ndir /= 3 ) error stop 'dt-rule = additive: ported for 3-D meshes only (the wedge term of MOSE_open is not on the GPU)'
-      if ( RANS .and. config%time_accurate .and. .not. obj_rans%point_implicit ) then
-        if ( eddy_dev /= 1 ) error stop 'dt-rule = additive with explicit turbulence sources: the stiffness bound is ported for SST only'
-        stiffc = max ( beta_star, 2d0 * max ( beta_1, beta_2 ) )
+      ! The GPU has the whole rule of MOSE_open 1.0.0: the 2-D axisymmetric wedge with viscosity takes the hoop-stress term
+      ! s_h of 8565f03 (delthe exactly zero written as two ordered comparisons, as there; wcen_f, the cell centres), explicit
+      ! turbulence sources the stiffness bounds of 7309c11 (SST, Wilcox 2006, SA). In 1-D and 2-D the sum runs over ndir
+      ! directions and the skew factor is the 3-D one only, as MOSE_open. dt_lack names a case the GPU lacks: dt-rule =
+      ! additive stops there; auto (the default of the MOSE_open dialect) takes min and says so, once. None is left now.
+      dt_lack = ''
+      if ( len_trim(dt_lack) > 0 ) then
+        if ( .not. config%dt_auto ) error stop 'dt-rule = additive: not on the GPU for this case ('//trim(dt_lack)//')'
+        if ( mpi_rank_ == 0 ) write(*,'(A)') '  [MOSE] NOTE dt-rule = auto takes min here ('//trim(dt_lack)//')'
+        config%dt_additive = .false.
       end if
     end if
+    if ( config%dt_additive ) then
+      ! the stiffness bounds of MOSE_open 7309c11, from the cell alone: SST max(beta*, 2 max(beta_1, beta_2)) omega,
+      ! Wilcox 2006 max(beta*, 2 beta_0) omega, SA 2 cw1 (1 + cw3^6)^(1/6) nu~/d^2 (stiffc < 0: the kernel reads d)
+      if ( RANS .and. config%time_accurate .and. .not. obj_rans%point_implicit ) then
+        select case ( eddy_dev )
+          case (1); stiffc = max ( beta_star, 2d0 * max ( beta_1, beta_2 ) )
+          case (3); stiffc = max ( beta_star_w, 2d0 * beta_0_w )
+          case (2); stiffc = - 2d0 * cw1_sa * ( 1d0 + cw3_sa**6 )**(1d0/6d0)
+        end select
+      end if
+    end if
+    call sa_stiffness_setup ( domain, stiffc < 0d0 )
     dt_rampa_last = rampa_fac; dt_stiffc_last = stiffc   ! mr-nonlocal: the same factors for the certificate
     do b = 1, domain % nb
       if (.not. is_local_block(b)) cycle

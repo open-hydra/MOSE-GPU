@@ -110,6 +110,13 @@
       if ( pimp ) then
         fk = 1d0 / ( 1d0 + dtl(i,j,k) * beta_star * ome )
         fw = 1d0 / ( 1d0 + dtl(i,j,k) * 2d0 * beta * ome )
+        ! Point-implicit factor of steady runs (MOSE_open 1.0.0, 2cc7bc9): it multiplies the whole increment of its row, the
+        ! fluxes already in R_flat here and the source below, so the steady state does not depend on the step (Yee and Shinn,
+        ! NASA TM-89415, eq. 3.1; Pulliam, AIAA 93-3360, eq. 8).
+        ! With k in the total energy the energy row first takes 1 - fk times the residual of the k row (MOSE_open ee1258f)
+        if ( k_energy_coupling ) R_flat(WR(i,j,k), np) = R_flat(WR(i,j,k), np) + ( 1d0 - fk ) * R_flat(WR(i,j,k), nt)
+        R_flat(WR(i,j,k), nt)   = R_flat(WR(i,j,k), nt)   * fk
+        R_flat(WR(i,j,k), nt+1) = R_flat(WR(i,j,k), nt+1) * fw
       end if
 
       R_flat(WR(i,j,k), nt)   = R_flat(WR(i,j,k), nt)   - Source(1) * Volume(i,j,k) * fk

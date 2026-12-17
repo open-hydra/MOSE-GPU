@@ -123,8 +123,9 @@ contains
     W(1,3) =  0.5d0*omega(2)
     W(3,1) = -0.5d0*omega(2)
 
-    W(2,3) =  0.5d0*omega(1)
-    W(3,2) = -0.5d0*omega(1)
+    ! W_ij = (du_i/dx_j - du_j/dx_i)/2 = -eps_ijk omega_k/2: W_23 = -omega_1/2 (MOSE_open 37e8094; the sign was reversed)
+    W(2,3) = -0.5d0*omega(1)
+    W(3,2) =  0.5d0*omega(1)
   end function
 
 

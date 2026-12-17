@@ -14,6 +14,14 @@ module MOSE_Lib_Newstate
   !> NaN primitive, as MOSE_open Check_And_Fix_State does. Device path only.
   logical, public :: state_check = .true.
 
+  !> MOSE_open 1.0.0 Count_Negative_Turbulence (69f3ccc): the cell updates of this rank whose stage made nu~, k or omega
+  !> negative before the realizability floor; a device counter, atomic only when it happens. Report_Negative_Turbulence
+  !> writes the one line of the end of the run.
+  integer(8) :: nneg_turb_c(1) = 0
+  !$acc declare create(nneg_turb_c)
+  logical, save :: nneg_ready = .false., nneg_reported = .false.
+  public :: Report_Negative_Turbulence
+
   !> Abstract interface relative to the "Newstate" procedure
   abstract interface
     subroutine Newstate_if ( domain, irk )
@@ -92,6 +100,12 @@ contains
     integer :: nbad_, ib_, jb_, kb_
     real(R8) :: hsel
 
+    if ( .not. nneg_ready ) then   ! the counter of the negative turbulence variables, on the device
+      nneg_turb_c = 0
+      !$acc update device(nneg_turb_c)
+      nneg_ready = .true.
+    end if
+
     !> The state update on the resident P_flat, one kernel per local block (Mod_Newstate_W); IRS on the device too.
     ! IRS on the device (MOSE_open Newstate_Conservative, IRS branch): the resident P_flatr is scaled by
     ! -dt/vol*strang and smoothed (Mod_IRS_W) first, and the state update below takes it pre-scaled.
@@ -159,6 +173,12 @@ contains
     ! Local
     integer :: b
     integer :: nbad_, ib_, jb_, kb_
+
+    if ( .not. nneg_ready ) then   ! the counter of the negative turbulence variables, on the device
+      nneg_turb_c = 0
+      !$acc update device(nneg_turb_c)
+      nneg_ready = .true.
+    end if
 
     !> MOSE_open Newstate_Primitive on the resident P_flat, one kernel per local block. With residual smoothing MOSE_open
     !> smooths the raw conservative residual (Residual_Smoothing, no scaling) and then converts it (Compute_Prim_Residual).
@@ -275,6 +295,7 @@ contains
     ! Per-cell gathered state (contiguous): nprim is a compile-time parameter, exact-size locals.
     real(R8) :: p_l(nprim), po_l(nprim)
     real(R8) :: consold(nprim), cons(nprim), res_l(nprim)
+    logical  :: neg_   ! a turbulence variable below zero before the floor
     ! Dims as scalars -- a dummy array referenced inside the
     ! acc region is implicitly copied per launch; scalars ride the launch parameters.
     integer :: nb1_, nb2_, nb3_, lo1_, hi1_, lo2_, hi2_, lo3_, hi3_
@@ -324,6 +345,7 @@ contains
     integer  :: tmin_, tmax_
     real(R8) :: p_l(nprim), po_l(nprim)
     real(R8) :: consold(nprim), cons(nprim), res_l(nprim)
+    logical  :: neg_   ! a turbulence variable below zero before the floor
     real(R8) :: dtlev_
     ps_ = .false.; if (present(prescaled)) ps_ = prescaled
     tmin_ = Tmin; tmax_ = Tmax; dtlev_ = dtlev
@@ -362,6 +384,7 @@ contains
     real(R8) :: rho, Rgas, temperature, Tdiff, inv_rho, modvel, q2, cp, gam, sound, a2, rho_T, rho_p, enthalpy
     real(R8) :: Theta, Denom, drho, drhoN, dyN, dt_, vol_, sYd, sdY, sR1, sR2, sv, sres, sdrdy, beta2
     real(R8) :: p_l(nprim), po_l(nprim), res_l(nprim), vel(3), invG(5,5), cres(5), pres(5)
+    logical  :: neg_   ! a turbulence variable below zero before the floor
     real(R8) :: Yi(ns1), drdyi(ns1), dhdyi(ns1), dyi(ns1), Rs(np), dPa(np)
     call field_block_index_params(b, boff, pi, pj)
 
@@ -517,9 +540,15 @@ contains
         if ( p_l(s) < 1d-20 ) p_l(s) = 1d-20
       end do
       if (RANS) then   ! SST_ / Wilcox2006_ / Spalart_Enforce_Realizability on the nrans turbulence variables
+        neg_ = .false.   ! MOSE_open Count_Negative_Turbulence, before the floor
         do s = nt, nt + nrans - 1
+          if ( p_l(s) < 0d0 ) neg_ = .true.
           if ( p_l(s) < 1d-10 ) p_l(s) = 1d-10
         end do
+        if ( neg_ ) then
+          !$acc atomic update
+          nneg_turb_c(1) = nneg_turb_c(1) + 1_8
+        end if
       end if
 
       do s = 1, nprim
@@ -529,4 +558,24 @@ contains
     !$acc end data
 
   end subroutine Newstate_Primitive_blk
+  !> MOSE_open 1.0.0 Report_Negative_Turbulence (69f3ccc): one line at the end of a RANS run in which a stage made nu~, k
+  !> or omega negative, so that the realizability floor changed the solution: how many cell updates had such a stage, over
+  !> the ranks. None: no line. Collective: every rank calls it (RANS is the same on every rank); once per run.
+  subroutine Report_Negative_Turbulence ()
+    use MOSE_Mod_MPI, only: mpi_is_root, mpi_allreduce_sum_r8_array
+    implicit none
+    real(R8) :: total(1)
+
+    if ( .not. RANS .or. nneg_reported ) return
+    nneg_reported = .true.
+    if ( nneg_ready ) then
+      !$acc update self(nneg_turb_c)
+    end if
+    total(1) = real(nneg_turb_c(1), R8)
+    call mpi_allreduce_sum_r8_array ( total, 1 )
+    if ( mpi_is_root .and. total(1) > 0d0 ) &
+      write(*,'(A,I0)') ' Turbulence variables below zero after a stage (set to the floor): ', nint(total(1), 8)
+
+  end subroutine Report_Negative_Turbulence
+
 end module MOSE_Lib_Newstate

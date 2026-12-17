@@ -22,7 +22,7 @@ contains
 
   subroutine read_ini(self, fini)
     use MOSE_Parameters_m
-    use MOSE_Global_m, only: omega_wall_c, sst_comp_c
+    use MOSE_Global_m, only: omega_wall_c, sst_comp_c, sst_dd_c
     use Finer, only: file_ini
 
     implicit none
@@ -87,7 +87,14 @@ contains
         if (error/=0) wkey = 'practical'
         select case ( trim(adjustl(wkey)) )
         case ('practical');  omega_wall_c(1) = 8d2
-        case ('asymptotic'); omega_wall_c(1) = 8d1
+        ! asymptotic: 6/beta_1 of SST (beta_1 = 0.075: 80), 6/beta_0 of Wilcox 2006 (beta_0 = 0.0708: 84.75), as MOSE_open
+        ! Mod_RANS after 17818ab
+        case ('asymptotic')
+          if ( index ( trim(self%rans_name), 'Wilcox2006' ) > 0 ) then
+            omega_wall_c(1) = 6d0 / 0.0708d0   ! beta_0 of MOSE_Mod_Wilcox2006 (that module uses this one: a literal here)
+          else
+            omega_wall_c(1) = 8d1
+          end if
         case default
           write(*,'(3A)') ' [ERROR] [MOSE-RANS] omega-wall-bc = ', trim(wkey), ': practical or asymptotic'
           error stop 'omega-wall-bc must be practical or asymptotic (see the [ERROR] line)'
@@ -105,9 +112,22 @@ contains
           error stop 'sst-production must be incompressible or compressible (see the [ERROR] line)'
         end select
 
+        ! SST dilatation dissipation (MOSE_open 1.0.0 sst-dilatation-dissipation, 9c25457): none (default), wilcox, zeman
+        wkey = 'none'
+        call fini%get(section_name=trim(codename)//'-RANS', option_name='sst-dilatation-dissipation', val=wkey, error=error)
+        if (error/=0) wkey = 'none'
+        select case ( trim(adjustl(wkey)) )
+        case ('none');   sst_dd_c(1) = 0
+        case ('wilcox'); sst_dd_c(1) = 1
+        case ('zeman');  sst_dd_c(1) = 2
+        case default
+          write(*,'(3A)') ' [ERROR] [MOSE-RANS] sst-dilatation-dissipation = ', trim(wkey), ': none, wilcox or zeman'
+          error stop 'sst-dilatation-dissipation must be none, wilcox or zeman (see the [ERROR] line)'
+        end select
+
       endif
     enddo
-    !$acc update device(omega_wall_c, sst_comp_c)
+    !$acc update device(omega_wall_c, sst_comp_c, sst_dd_c)
 
     ! SAcomp: the model name exactly (MOSE_open Setup_RANS_Model)
     self%SAcomp = ( trim(self%rans_name) == 'SAcomp' )

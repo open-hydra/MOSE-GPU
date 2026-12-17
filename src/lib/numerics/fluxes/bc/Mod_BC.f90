@@ -52,12 +52,12 @@ contains
     do i = 1, nbnd
       if (.not. is_local_block(domain % bc(i) % b)) cycle
       select case (domain % bc(i) % type)
-        case (0, 1, 2, 3, 4, 5, 6, 11, 22, 24)
+        case (0, 1, 2, 3, 4, 5, 6, 11, 22, 24, 25)
           ! type 0 = "none"/degenerate 2D k-faces: device no-op flux (no dispatch case) +
           ! zero-gradient ghost (matches host Fill_Ghost_Cell case(0)); k-gradient is 0 on a
-          ! 1-cell-k mesh so there is no spanwise flux to compute.
-          if (domain % bc(i) % type == 4 .and. ROTATING_FRAME) &
-            error stop 'F4c device BC: rotating-frame inflow (type 4) not ported'
+          ! 1-cell-k mesh so there is no spanwise flux to compute. 25 = MOSE_open 408 (the inflow closure of type 4).
+          if ((domain % bc(i) % type == 4 .or. domain % bc(i) % type == 25) .and. ROTATING_FRAME) &
+            error stop 'F4c device BC: rotating-frame inflow (type 4, 25) not ported'
         case (666)
           ! chimera: device gather ghost (Ghost_Chimera) + connection flux twin.
           ! Every donor must be local (the host fallback would read stale P on the
@@ -101,11 +101,14 @@ contains
     use MOSE_Global_m, only: nsc, nrans, nprim, ROTATING_FRAME
     use MOSE_Mod_MPI, only: is_local_block, mpi_size_, mpi_is_root
     use MOSE_Mod_GhostExchange, only: finalize_pg_tables
-    use MOSE_Lib_BC, only: conn_fast_dev, seam_visc_dev
+    use MOSE_Lib_BC, only: conn_fast_dev, seam_visc_dev, Face_Index
+    use MOSE_Parameters_m, only: DIR_NORMAL
+    use MOSE_Global_m, only: VISC, ndir
+    use MOSE_Lib_Metrics, only: delthe
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
-    integer  :: b, f, i, js, upper, nb, nbnd, Bm, Im, Jm, Km, Fm, Fi, Fj, Fk
+    integer  :: b, f, i, js, upper, nb, nbnd, Bm, Im, Jm, Km, Fm, Fi, Fj, Fk, wdir
     real(R8) :: tv(3), tmod
 
     nb   = domain % nb
@@ -198,11 +201,58 @@ contains
     allocate ( domain % bc_mach(nbnd), domain % bc_t0(nbnd), domain % bc_p0(nbnd), &
                domain % bc_relfac(nbnd), domain % bc_alpha(nbnd), domain % bc_beta(nbnd), &
                domain % bc_pamb(nbnd), domain % bc_ci(nsc,nbnd), domain % bc_rans(max(nrans,1),nbnd), &
-               domain % bc_tvec(3,nbnd), domain % bc_pg(nprim,6,nbnd), domain % bc_tw(nbnd) )
+               domain % bc_tvec(3,nbnd), domain % bc_pg(nprim,6,nbnd), domain % bc_tw(nbnd), &
+               domain % bc_sx(nbnd), domain % bc_yn(nbnd), domain % bc_wq(nbnd) )
     domain % bc_mach = 0d0; domain % bc_t0 = 0d0; domain % bc_p0 = 0d0; domain % bc_relfac = 0d0
     domain % bc_alpha = 0d0; domain % bc_beta = 0d0; domain % bc_pamb = 0d0
     domain % bc_ci = 0d0; domain % bc_rans = 0d0; domain % bc_tvec = 0d0; domain % bc_pg = 0d0
     domain % bc_tw = 0d0
+    domain % bc_sx = 0d0; domain % bc_yn = 0d0; domain % bc_wq = 0d0
+
+    ! Walls and 400 faces (wall-ghost = wall-value, Ghost_Wall_Value): the ratio s = l0/l1 of the MUSCL distances behind the
+    ! face (MOSE_open Mod_Metrics, Extrapolation_Ratio, from the nodes) and the wall distance of the boundary cell
+    do i = 1, nbnd
+      js = domain % bc_perm(i)
+      select case (domain % bc(js) % type)
+        case (5, 6, 8, 9, 10, 11, 12, 13, 1000)
+          Bm = domain % bc(js) % b
+          if (.not. is_local_block(Bm)) cycle
+          domain % bc_sx(i) = Extrapolation_Ratio ( domain % blk(Bm) % node, domain % bc(js) % i, domain % bc(js) % j, &
+                                                    domain % bc(js) % k, domain % bc(js) % f, domain % blk(Bm) % dim )
+          domain % bc_yn(i) = domain % blk(Bm) % yn(domain % bc(js) % i, domain % bc(js) % j, domain % bc(js) % k)
+          ! a wall 301 (type 5): its heat flux q_w in bc_tw (positive into the fluid, MOSE_open 0a40033) and M(Dir,:) . n of
+          ! the cell, the factor of the wall temperature dT = -q_w / (2 k M(Dir,:) . n) (MOSE_open Wall_State_Heat)
+          if ( domain % bc(js) % type == 5 ) then
+            call Face_Index ( domain % bc(js) % f, wdir, domain % bc(js) % i, domain % bc(js) % j, domain % bc(js) % k, &
+                              Fi, Fj, Fk )
+            domain % bc_tw(i) = domain % bc(js) % qw
+            domain % bc_wq(i) = dot_product ( domain % blk(Bm) % M(domain % bc(js) % i, domain % bc(js) % j, &
+                                                                     domain % bc(js) % k) % c(wdir,:), &
+                                              domain % blk(Bm) % dir(wdir) % f(Fi,Fj,Fk) % n )
+          end if
+      end select
+    end do
+
+    ! MOSE_open Check_Wedge_Axis (1aae4f3), the 2-D axisymmetric wedge: a viscous run stops when a boundary face of the
+    ! wedge has zero area, the axis exactly at r = 0 (behind such a face the ghost cell copies the cell, and the hoop stress
+    ! of the first row is wrong, by 1/6 of it in a Homann flow, with the metric of mean). The meshes of MOSE put the axis
+    ! nodes at a small radius. The 3-D sector and polar-line parts of that check are not ported.
+    if ( VISC .and. ndir == 2 .and. .not. ( delthe >= 0d0 .and. delthe <= 0d0 ) ) then
+      do i = 1, domain % nbound
+        Bm = domain % bc(i) % b
+        if (.not. is_local_block(Bm)) cycle
+        call Face_Index ( domain % bc(i) % f, wdir, domain % bc(i) % i, domain % bc(i) % j, domain % bc(i) % k, Fi, Fj, Fk )
+        if ( domain % blk(Bm) % dir(wdir) % f(Fi,Fj,Fk) % a > 0d0 ) cycle
+        write(*,'(A,I0,A,3(1X,I0),A,I0,A)') ' [ERROR] block ', Bm, ', cell', domain % bc(i) % i, domain % bc(i) % j, &
+                                              domain % bc(i) % k, ', face ', domain % bc(i) % f, &
+                                              ': a face of zero area on the 2-D axisymmetric wedge (type 200):'
+        write(*,'(A)') ' [ERROR]   the axis is exactly at r = 0, where the ghost cells behind the faces of zero area copy the'
+        write(*,'(A)') ' [ERROR]   cells: an axis not treated completely (the hoop stress of the first row of cells would be'
+        write(*,'(A)') ' [ERROR]   wrong, by 1/6 of it in a Homann flow). Put the axis nodes at a small radius, 1e-6 of the'
+        write(*,'(A)') ' [ERROR]   radial size of the first cell, as the meshes of MOSE do.'
+        error stop 'axis of the 2-D axisymmetric wedge at r = 0 (see above)'
+      end do
+    end if
 
     do i = 1, nbnd
       js = domain % bc_perm(i)                                                   ! sorted slot i <- file-order bc(js)
@@ -210,8 +260,8 @@ contains
         domain % bc_tw(i) = domain % bc(js) % Tw
         cycle
       end if
-      if (domain % bc(js) % type /= 4 .and. domain % bc(js) % type /= 22 .and. &
-          domain % bc(js) % type /= 1001 .and. domain % bc(js) % type /= 24) cycle   ! 22 + manifold(1001) routed as 4; 24 = outlet (pamb, rel_fac)
+      if (domain % bc(js) % type /= 4 .and. domain % bc(js) % type /= 22 .and. domain % bc(js) % type /= 25 .and. &
+          domain % bc(js) % type /= 1001 .and. domain % bc(js) % type /= 24) cycle   ! 22, 25 + manifold(1001) routed as 4; 24 = outlet (pamb, rel_fac)
       Bm = domain % bc(js) % b
       if (.not. is_local_block(Bm)) cycle
       if (domain % bc(js) % type == 1001) then
@@ -221,8 +271,8 @@ contains
         ! device source-face reduction in BC_Manifold_Update).
         domain % bc_mach(i)   = -10.0d0
         domain % bc_relfac(i) = 1.0d0
-        domain % bc_alpha(i)  = 0.0d0
-        domain % bc_beta(i)   = 0.0d0
+        domain % bc_alpha(i)  = DIR_NORMAL                ! along the normal of the face, as the host case(1001) of
+        domain % bc_beta(i)   = DIR_NORMAL                ! MOSE_open (huge, huge) after fc8beac
         domain % bc_ci(1:nsc,i) = 1.0d0
         if (nrans > 0) domain % bc_rans(1:nrans,i) = 1.0d-6
       else
@@ -232,7 +282,17 @@ contains
       domain % bc_relfac(i) = domain % bc(js) % rel_fac
       domain % bc_alpha(i)  = domain % bc(js) % alpha
       domain % bc_beta(i)   = domain % bc(js) % beta
+      ! A legacy-dialect type 4 that the subsonic or mass-flux closure takes (mach < 1) meant with 0, 0 "along the face
+      ! normal" (the rule of before atan(n2/n1), atan(n3/n1)): it keeps that meaning as the token 'normal'. The closure
+      ! now reads explicit 0, 0 as +x, as MOSE_open (fc8beac); the legacy supersonic (mach > 1) took 0, 0 as +x already.
+      if ( domain % bc(js) % type == 4 .and. domain % bc(js) % open_type == 0 .and. domain % bc(js) % mach < 1d0 .and. &
+           domain % bc(js) % alpha == 0d0 .and. domain % bc(js) % beta == 0d0 ) then
+        domain % bc_alpha(i) = DIR_NORMAL
+        domain % bc_beta(i)  = DIR_NORMAL
+      end if
       domain % bc_pamb(i)   = domain % bc(js) % pamb
+      ! MOSE_open 420 (mach < 0, IO_BC_Open Nozzle_States): p_design in bc_tw, free on type 22
+      if ( domain % bc(js) % type == 22 .and. domain % bc(js) % mach < 0d0 ) domain % bc_tw(i) = domain % bc(js) % Tw
       ! bc%ci is laid out [ RANS(1:nrans) , species(1:nsc) ] (see host BC_Fluxes); the outlet (24) has no composition
       if (allocated(domain % bc(js) % ci)) then
         domain % bc_ci(1:nsc,i) = domain % bc(js) % ci(nrans+1:nrans+nsc)
@@ -344,6 +404,53 @@ contains
     if (mpi_size_ > 1) call finalize_pg_tables(domain)
 
   end subroutine Setup_BC_Device
+
+
+  !> Ratio s = l0/l1 of the distances of the MUSCL reconstruction at the first interior face behind boundary face Fm of
+  !> cell (Im,Jm,Km): l0 = (dl_g + dl_1)/2, l1 = (dl_1 + dl_2)/2 along the direction of the face, the cell lengths the
+  !> norm of the mean edge; the ghost cell of BC_Extrapolate_Metrics (linear ghost nodes) has the edge of the first cell,
+  !> so dl_g = dl_1 and s = 2 dl_1/(dl_1 + dl_2); 0 with one cell along that direction. From the nodes. MOSE_open 1.0.0
+  !> Lib_Metrics Extrapolation_Ratio (601cef9, with cc4caf1), line by line.
+  function Extrapolation_Ratio ( node, Im, Jm, Km, Fm, n ) result ( s )
+    use iso_fortran_env, only: R8 => real64
+    use MOSE_Types_m, only: MOSE_vector_3D_type
+    implicit none
+    type(MOSE_vector_3D_type), intent(in) :: node(0:,0:,0:)
+    integer, intent(in) :: Im, Jm, Km, Fm, n(3)
+    real(R8) :: s
+    integer  :: d, a(0:2), t1, t2, p, q, x(3)
+    real(R8) :: e1(3), e2(3), n0(3), n1(3), n2(3)
+
+    s = 0d0
+    d = (Fm + 1) / 2
+    if ( n(d) < 2 ) return
+    x = [Im, Jm, Km]
+    if ( mod(Fm,2) == 1 ) then
+      a = [x(d) - 1, x(d), x(d) + 1]
+    else
+      a = [x(d), x(d) - 1, x(d) - 2]
+    end if
+    e1 = 0d0 ; e2 = 0d0
+    select case (d)
+      case (1) ; t1 = 2 ; t2 = 3
+      case (2) ; t1 = 1 ; t2 = 3
+      case default ; t1 = 1 ; t2 = 2
+    end select
+    do q = 0, 1
+      do p = 0, 1
+        x = [Im, Jm, Km]
+        x(t1) = x(t1) - 1 + p
+        x(t2) = x(t2) - 1 + q
+        x(d) = a(0) ; n0 = node(x(1),x(2),x(3)) % c
+        x(d) = a(1) ; n1 = node(x(1),x(2),x(3)) % c
+        x(d) = a(2) ; n2 = node(x(1),x(2),x(3)) % c
+        e1 = e1 + ( n1 - n0 )
+        e2 = e2 + ( n2 - n1 )
+      enddo
+    enddo
+    s = 2d0 * norm2(0.25d0*e1) / ( norm2(0.25d0*e1) + norm2(0.25d0*e2) )
+
+  end function Extrapolation_Ratio
 
 
   !----------------------------------------------------------------------------
@@ -913,8 +1020,9 @@ contains
                              BC_Inflow_Outflow, BC_Outlet, BC_Inflow_Nozzle, BC_Connection_Eul, &
                              BC_Connection_Visc, BC_Connection_Visc_fast, BC_Connection_Eul_lean, BC_Connection_Visc_lean, &
                              conn_fast_dev, BC_Rotational_Periodic_Eul, BC_Wall_Heat_dev, &
-                             seam_visc_dev, BC_Rotational_Periodic_Visc, &
+                             seam_visc_dev, BC_Rotational_Periodic_Visc, BC_Open_Turbulent_Stress, &
                              BC_Wall_Temperature_dev
+    use MOSE_Lib_RANS, only: stress_dev   ! k-energy-coupling: the open-face stress (bc_record_apply.inc)
 
     implicit none
     integer,  intent(in)    :: n(3), nbnd, nbf6(6), off
@@ -1009,8 +1117,9 @@ contains
                              BC_Inflow_Outflow, BC_Outlet, BC_Inflow_Nozzle, BC_Connection_Eul, &
                              BC_Connection_Visc, BC_Connection_Visc_fast, BC_Connection_Eul_lean, BC_Connection_Visc_lean, &
                              conn_fast_dev, BC_Rotational_Periodic_Eul, BC_Wall_Heat_dev, &
-                             seam_visc_dev, BC_Rotational_Periodic_Visc, &
+                             seam_visc_dev, BC_Rotational_Periodic_Visc, BC_Open_Turbulent_Stress, &
                              BC_Wall_Temperature_dev
+    use MOSE_Lib_RANS, only: stress_dev   ! k-energy-coupling: the open-face stress (bc_record_apply.inc)
     use MOSE_Field_m,  only: dboff, dpi, dpj
     use MOSE_Lib_Multirate_Base, only: mr_dn
     implicit none

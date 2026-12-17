@@ -610,6 +610,7 @@ contains
     use MOSE_Lib_Preconditioning, only: obj_prec
     use MOSE_Lib_Omega_Relax, only: obj_omega_relax
     use MOSE_Lib_Limiters, only: lim_dev
+    use MOSE_IO_RANS, only: obj_rans
     use MOSE_Global_m, only: gc, VISC_ => VISC
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -626,6 +627,10 @@ contains
       if ( obj_omega_relax%active ) error stop 'multirate: no omega-source-relax'
       if ( ROTATING_FRAME .or. soot ) error stop 'multirate: no rotating frame and no soot (host sources)'
       if ( RANS .and. eddy_dev /= 1 ) error stop 'multirate: turbulence SST or laminar only (other sources sweep the block)'
+      ! SST-RC: SST_RC_Blk and RC_Prepare have no box or level selection, they sweep whole blocks in every stage; one level
+      ! only, as MOSE_open refuses -RC with max-level > 0 (Mod_Multirate Check_Domain)
+      if ( RANS .and. obj_rans % SpalartShur .and. obj_mr%lmax /= 0 ) &
+        error stop 'multirate: SST-RC only with mr-lmax = 0 (the correction is computed on whole blocks)'
       if ( domain%n_chim > 0 ) error stop 'multirate: no chimera faces (666) in this version'
       if ( config%MGL /= 1 ) error stop 'multirate: one multigrid level only'
     end if

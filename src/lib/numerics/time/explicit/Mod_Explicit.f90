@@ -465,7 +465,7 @@ contains
       !$acc&  domain%bc_mach, domain%bc_t0, domain%bc_p0,     &
       !$acc&  domain%bc_relfac, domain%bc_alpha, domain%bc_beta, &
       !$acc&  domain%bc_pamb, domain%bc_ci, domain%bc_rans,   &
-      !$acc&  domain%bc_tvec, domain%bc_tw, domain%bc_pg)
+      !$acc&  domain%bc_tvec, domain%bc_tw, domain%bc_sx, domain%bc_yn, domain%bc_wq, domain%bc_pg)
     end if
     if (domain%n_conn > 0) then
       !$acc enter data copyin(domain%conn_im, domain%conn_jm,   &

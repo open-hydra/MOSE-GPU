@@ -17,6 +17,7 @@ module MOSE_IO_BC_Open
   use MOSE_Types_m
   use MOSE_Global_m
   use MOSE_IO_Wall, only: viscous_flag, coupling_flag
+  use MOSE_Parameters_m, only: DIR_NORMAL
 
   implicit none
   private
@@ -25,7 +26,6 @@ module MOSE_IO_BC_Open
   public :: Detect_BC_Dialect
   public :: Skip_BC_Record
   public :: Read_BC_Record_Open
-  public :: Resolve_Open_BC_Direction
 
   integer, parameter :: BC_DIALECT_LEGACY = 0
   integer, parameter :: BC_DIALECT_OPEN   = 1
@@ -46,6 +46,9 @@ module MOSE_IO_BC_Open
   real(R8), parameter :: MACH_STAGNATION = 0.0d0
   real(R8), parameter :: MACH_MASSFLUX_T0 = -10.0d0
   real(R8), parameter :: MACH_MASSFLUX_T  = -1.0d0
+  !> 408 (MOSE_open BC_Inlet_un_T): the normal velocity un in bc%p0, the static T in bc%T0 (BC_Subsonic_Inflow, mass-flux
+  !> branch, Un3 = rel_fac un + (1 - rel_fac) Un)
+  real(R8), parameter :: MACH_VELOCITY_T  = -2.0d0
 
 contains
 
@@ -258,6 +261,7 @@ contains
           bc%T0, bc%p0, alpha_tok, beta_tok, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
         call Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
+        call Inward_Mass_Flux ( bc, open_type, bc%p0, 'g' )
         bc%mach = MACH_MASSFLUX_T0
         bc%pamb = PAMB_FORCE_INFLOW
         bc % type = 4
@@ -279,6 +283,7 @@ contains
           write(*,*) '          inflow closure has no such relaxation. Only rel_fac = 1 is supported.'
           error stop 'IO_BC (MOSE_open dialect): BC 404 with rel_fac /= 1 not supported'
         endif
+        call Inward_Mass_Flux ( bc, open_type, bc%p0, 'g' )
         bc%mach = MACH_MASSFLUX_T
         bc%pamb = PAMB_FORCE_INFLOW
         bc % type = 4
@@ -286,7 +291,9 @@ contains
       ! ── 405: supersonic inlet, Mach + static T + static p ───────────────────
       ! The legacy supersonic closure (mach > 1) takes its p0/T0 arguments as
       ! static values, so the open fields map straight across; the direction
-      ! follows MOSE_open (Set_Inflow_Direction / Resolve_Open_BC_Direction).
+      ! follows MOSE_open 80df4ec: a 'normal' angle stays the token (DIR_NORMAL,
+      ! Set_Inflow_Direction) and BC_Supersonic_Inflow takes it from the normal
+      ! of the face into the domain at every call.
       case (405)
         allocate( bc % ci(1 : nsc+nrans) )
         read( unitfile,*,iostat=ios ) &
@@ -328,17 +335,20 @@ contains
         bc % type = 667
 
       ! ── 420: choked-nozzle inlet ────────────────────────────────────────────
-      ! The legacy BC_Inflow_Nozzle carries psub/psup in the alpha/beta columns
-      ! *in bar* (it multiplies both by 1e5) and the mass flux g in the pamb
-      ! column; mach == 0 selects the g-driven supersonic branch.
+      ! MOSE_open 1.0.0 (448221e, d940565): the face takes the inflow at T0, p0 for
+      ! p_sub <= p < p0, the mass flux g for p_shock <= p < p_sub, and below both the
+      ! supersonic design exit state of the record, computed here once
+      ! (Nozzle_Design_State). Stored for BC_Inflow_Nozzle as: alpha = p_sub [Pa],
+      ! beta = p_shock [Pa], Tw = p_design [Pa], mach = -rho_design (< 0: the
+      ! 1.0.0 branches; the legacy 22, mach >= 0, keeps alpha, beta in bar and the
+      ! Newton of the face), g in pamb.
       case (420)
         allocate( bc % ci(1 : nsc+nrans) )
         read( unitfile,*,iostat=ios ) &
           bc%T0, bc%p0, psub, psup, bc%pamb, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
-        bc%alpha = psub * 1.0d-5
-        bc%beta  = psup * 1.0d-5
-        bc%mach  = 0.0d0
+        call Inward_Mass_Flux ( bc, open_type, bc%pamb, 'g' )
+        call Nozzle_States ( bc, psub, psup )
         bc % type = 22
 
       ! ── 501: manifold mean connection ───────────────────────────────────────
@@ -368,15 +378,22 @@ contains
         bc % type = 24
 
       ! ── 408: inlet, prescribed normal velocity + static T ───────────────────
-      ! No legacy counterpart (the legacy closures prescribe a mass flux or
-      ! stagnation conditions, never a velocity). Internal type 25
-      ! (BC_Inlet_Velocity); host path only, the device guard stops on it.
+      ! MOSE_open BC_Inlet_un_T (b29130b, with the sign of b41e597): the
+      ! inflow closure of type 4 in its mass-flux branch with the marker
+      ! MACH_VELOCITY_T (un in p0, T in T0, rel_fac relaxing un towards the
+      ! normal velocity of the cell), closing the face when the gas leaves.
+      ! Internal type 25: the same flux kernel call as type 4, the cubic
+      ! ghost of MOSE_open (Lib_Ghost case default) instead of zero gradient.
       case (408)
         allocate( bc % ci(1 : nsc+nrans) )
         read( unitfile,*,iostat=ios ) &
           bc%T0, bc%un, alpha_tok, beta_tok, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
         call Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
+        call Inward_Mass_Flux ( bc, open_type, bc%un, 'un' )
+        bc%p0   = bc%un
+        bc%mach = MACH_VELOCITY_T
+        bc%pamb = PAMB_FORCE_INFLOW
         bc % type = 25
 
       ! ── Types that the legacy field set cannot express exactly ──────────────
@@ -399,87 +416,331 @@ contains
   end subroutine Read_BC_Record_Open
 
 
-  !> Post-metrics resolution of the inflow directions of a MOSE_open bc file (MOSE_open parse_dir_tok +
-  !> Compute_Inflow_Direction: each component is an explicit angle, used as it is, or the token 'normal',
-  !> alpha = atan(n2/(n1+1e-20)), beta = atan(n3/(n1+1e-20)) of the face normal; explicit 0, 0 is +x).
-  !>
-  !> The subsonic and mass-flux closures (401-404, 407 -> legacy 4, 408 -> 25) evaluate that same expression at
-  !> every call when both columns are zero (the legacy rule). A record with both components 'normal' therefore
-  !> keeps 0, 0 and the closure resolves it on the device at every call, as MOSE_open does (and as the production
-  !> cases, which read ATLAS bc files, always ran). A 'normal' component next to an explicit one is resolved here;
-  !> a pair that ends at 0, 0 on a face whose normal is not along x is refused: the legacy rule would turn it into
-  !> the face normal, MOSE_open means +x. The supersonic closure (405) has no face-normal rule and takes the
-  !> angles as absolute: its 'normal' components are always resolved here, explicit zeros are +x as in MOSE_open.
-  subroutine Resolve_Open_BC_Direction ( domain )
-    use MOSE_Lib_BC, only: Face_Index
-    use MOSE_Mod_MPI, only: is_local_block
+  !> MOSE_open b41e597 (23/10/2026): the mass flux g of an inlet 403, 404 or 420 is positive into the domain on every face.
+  !> Zero, or a negative value on a face 1, 3 or 5, stops the run (MOSE_open Need_Inward); a negative value on a face 2, 4
+  !> or 6 is taken as its magnitude. The closures of the GPU take g along the face normal of the solver, which points
+  !> toward growing index (into the domain on faces 1, 3, 5, out of it on 2, 4, 6), so g is stored here as
+  !> -BC_Sign |g| = (2 mod(f,2) - 1) |g|, what the flux routines of MOSE_open take: the same bits, with no change to the
+  !> device code. A positive value on a face 2, 4 or 6, which before meant gas leaving through the inlet, now enters.
+  subroutine Inward_Mass_Flux ( bc, open_type, g, name )
     implicit none
-    type(MOSE_domain_type), intent(inout) :: domain
-    ! Local
-    integer  :: i, Bm, Fm, dir, fi, fj, fk, ot
-    logical  :: an, bn, rule
-    real(R8) :: normal(3), alpha_n, beta_n
-    real(R8), parameter :: ANGLE_TOL = 1.0d-10
+    type(MOSE_bc_type), intent(in) :: bc
+    integer,            intent(in) :: open_type
+    real(R8),        intent(inout) :: g
+    character(len=*),   intent(in) :: name
 
-    do i = 1, domain % nbound
-      ot = domain % bc(i) % open_type
-      select case (ot)
-      case (401:405, 407, 408)
-      case default
-        cycle
-      end select
-      an   = domain % bc(i) % alpha_from_normal
-      bn   = domain % bc(i) % beta_from_normal
-      rule = ( ot /= 405 )                       ! the closure applies the face-normal rule to 0, 0
-      if ( rule .and. an .and. bn ) cycle        ! both 'normal': the closure's own per-call rule
-      if ( .not. rule .and. .not. (an .or. bn) ) cycle   ! 405 with explicit angles: absolute, nothing to do
-      Bm = domain % bc(i) % b
-      if (.not. is_local_block(Bm)) cycle
-      Fm = domain % bc(i) % f
-      call Face_Index ( Fm, dir, domain % bc(i) % i, domain % bc(i) % j, domain % bc(i) % k, fi, fj, fk )
-      normal  = domain % blk(Bm) % dir(dir) % f(fi,fj,fk) % n
-      alpha_n = atan( normal(2) / ( normal(1) + 1d-20 ) )
-      beta_n  = atan( normal(3) / ( normal(1) + 1d-20 ) )
-      if (an) domain % bc(i) % alpha = alpha_n
-      if (bn) domain % bc(i) % beta  = beta_n
-      if ( rule .and. domain % bc(i) % alpha == 0.0d0 .and. domain % bc(i) % beta == 0.0d0 ) then
-        if ( abs(alpha_n) > ANGLE_TOL .or. abs(beta_n) > ANGLE_TOL ) then
-          write(*,*) '  [ERROR] BC ', ot, ' with flow direction 0, 0 (explicit) on a face whose normal is not along x'
-          write(*,*) '          (block ', Bm, ' face ', Fm, ', angles of the normal ', alpha_n, beta_n, ').'
-          write(*,*) '          MOSE_open reads 0, 0 as the +x direction; the GPU subsonic closure reads it as'
-          write(*,*) '          "along the face normal". Write the direction as normal, normal or as explicit angles.'
-          error stop 'IO_BC (MOSE_open dialect): explicit 0, 0 inflow direction on a face not normal to x'
-        end if
+    if ( g == 0d0 ) then
+      write(*,'(A,I0,A,I0,3A,I0,3A)') '  [ERROR] BC ', open_type, ' (block ', bc%b, '): ', name, ' = 0 on face ', bc%f, &
+                                     ': an inlet needs a flow into the domain (', name, ' > 0 on every face)'
+      error stop 'IO_BC (MOSE_open dialect): inlet with zero mass flux or velocity'
+    else if ( g < 0d0 .and. mod(bc%f, 2) == 1 ) then
+      write(*,'(A,I0,A,I0,3A,ES12.5,A,I0,A)') '  [ERROR] BC ', open_type, ' (block ', bc%b, '): ', name, ' = ', g, &
+                                        ' on face ', bc%f, ' means gas leaving the domain: an inlet only lets gas in'
+      error stop 'IO_BC (MOSE_open dialect): inlet with an outward mass flux or velocity'
+    end if
+    g = real ( 2 * mod(bc%f, 2) - 1, R8 ) * abs ( g )
+
+  end subroutine Inward_Mass_Flux
+
+
+  !> MOSE_open 1.0.0 Nozzle_States (448221e, d940565) for a record of type 420: the thresholds must satisfy
+  !> 0 < p_sup <= p_sub < p0; the supersonic design exit state (p_design, rho_design) and the pressure p_shock behind a
+  !> normal shock at that exit from Nozzle_Design_State, with its stops (g above the choked mass flux G* by more than 1e-9
+  !> of it; the critical or design state at or below the lowest temperature of the tables; T0 above Tmax - 1). A record
+  !> with the T0, p0, |g| and mass fractions of the previous record of type 420 takes its states (ATLAS writes one record
+  !> per face cell). Stored as described at case (420).
+  subroutine Nozzle_States ( bc, psub, psup )
+    use FLINT_Lib_Thermodynamic, only: Tmin, Tmax
+    implicit none
+    type(MOSE_bc_type), intent(inout) :: bc
+    real(R8), intent(in) :: psub, psup
+    real(R8), save :: lT0 = -1d0, lp0 = -1d0, lg = -1d0, lpd = 0d0, lrd = 0d0, lps = 0d0
+    real(R8), allocatable, save :: lci(:)
+    real(R8) :: g, Gstar, pd, rd, ps
+    integer  :: status
+
+    if ( .not. ( psup > 0d0 .and. psup <= psub .and. psub < bc%p0 ) ) then
+      write(*,'(A,I0,A,3(ES23.16,A))') '  [ERROR] BC 420 (block ', bc%b, '): p_sup = ', psup, ', p_sub = ', psub, &
+                                       ', p0 = ', bc%p0, ': the thresholds must satisfy 0 < p_sup <= p_sub < p0'
+      error stop 'IO_BC (MOSE_open dialect): BC 420 thresholds'
+    end if
+    g = abs ( bc%pamb )
+    if ( allocated(lci) ) then
+      if ( lT0 == bc%T0 .and. lp0 == bc%p0 .and. lg == g .and. all ( lci == bc%ci(nrans+1:nrans+nsc) ) ) then
+        bc%alpha = psub; bc%beta = lps; bc%Tw = lpd; bc%mach = - lrd
+        return
       end if
-    end do
+    end if
+    call Nozzle_Design_State ( bc%T0, bc%p0, g, bc%ci(nrans+1:nrans+nsc), Gstar, pd, rd, ps, status )
+    if ( status > 1 ) then
+      select case ( status )
+      case ( 2 )
+        write(*,'(A,2(ES23.16,A),I0,A)') '  [ERROR] BC 420: T0 = ', bc%T0, ', p0 = ', bc%p0, ': the critical state of the '// &
+          'reservoir is at or below the lowest temperature of the tables of the gas, ', max(Tmin, 1), ' K'
+      case ( 3 )
+        write(*,'(A,2(ES23.16,A))') '  [ERROR] BC 420: g = ', g, ' is above the choked mass flux G* = ', Gstar, &
+          ' of T0, p0 and the gas: no nozzle exit has that mass flux'
+      case ( 4 )
+        write(*,'(A,3(ES23.16,A),I0,A)') '  [ERROR] BC 420: T0 = ', bc%T0, ', p0 = ', bc%p0, ', g = ', g, &
+          ': the supersonic design exit state is at or below the lowest temperature of the tables of the gas, ', max(Tmin, 1), ' K'
+      case ( 6 )
+        write(*,'(A,ES23.16,A,I0,A)') '  [ERROR] BC 420: T0 = ', bc%T0, ' is above ', Tmax - 1, &
+          ' K, one kelvin below the last row of the tables of the gas'
+      case default
+        write(*,'(A,3(ES23.16,A))') '  [ERROR] BC 420: T0 = ', bc%T0, ', p0 = ', bc%p0, ', g = ', g, &
+          ': the states of the nozzle did not converge'
+      end select
+      error stop 'IO_BC (MOSE_open dialect): BC 420 design state'
+    end if
+    bc%alpha = psub; bc%beta = ps; bc%Tw = pd; bc%mach = - rd
+    lT0 = bc%T0; lp0 = bc%p0; lg = g; lpd = pd; lrd = rd; lps = ps
+    if ( allocated(lci) ) deallocate ( lci )
+    allocate ( lci(nsc) ); lci = bc%ci(nrans+1:nrans+nsc)
 
-  end subroutine Resolve_Open_BC_Direction
+  end subroutine Nozzle_States
 
 
-  !> Translate the open direction tokens into the legacy alpha/beta columns.
-  !>
-  !> MOSE_open writes alpha/beta as character tokens: a number (radians) or the
-  !> word 'normal', resolved per face as atan(n2/n1), atan(n3/n1). The legacy
-  !> subsonic/mass-flux closure applies that very same formula whenever both
-  !> columns are zero, so 'normal' translates to a plain 0 -- exactly, not
-  !> approximately.
+  !> MOSE_open 1.0.0 Lib_BC_Fluxes_Inflow_Nozzle Nozzle_Design_State (448221e, d940565), line by line (host, at set-up):
+  !> the throat by a scan of [Tlo, T0] and a golden-section search of the maximum of the isentropic mass flux G(T), the
+  !> design exit temperature by a bracketed Newton/bisection of phi(T) = h(T) + (g/rho(T))^2/2 - h0 on [Tlo, Tstar], then
+  !> p_design, rho_design, and p_shock by bisection of the impulse residual on [Tstar, T0]. status: 0 the design state;
+  !> 1 the sonic state; 2 T0 not above Tlo or the maximum of G at an end; 3 g above (1 + 1e-9) G*; 4 phi(Tlo) <= 0; 5 a loop
+  !> did not end; 6 T0 above Tmax - 1. The isentropic integral is the GPU Trapezoidal (Lib_BC), array-free, same order.
+  subroutine Nozzle_Design_State ( BC_T0, BC_p0, g, BC_ci, Gstar, p_design, rho_design, p_shock, status )
+    use FLINT_Lib_Thermodynamic, only: f_tabT, h_tab, cp_tab, Ri_tab, Tmin, Tmax
+    use MOSE_Lib_BC, only: Trapezoidal
+    implicit none
+    real(R8), intent(in)  :: BC_T0, BC_p0, g, BC_ci(nsc)
+    real(R8), intent(out) :: Gstar, p_design, rho_design, p_shock
+    integer, intent(out)  :: status
+    integer,  parameter :: nscan = 64, max_golden = 60, max_newton = 32, max_steps = 2300, max_shock = 70
+    real(R8), parameter :: gr = 0.6180339887498949_R8
+    real(R8), parameter :: band = 1.0e-9_R8
+    integer  :: s, k, kmax, it, run
+    real(R8) :: h0_, Rgas, Tlo, Ta, Tb, Tc, Td, Gc, Gd, Gmax, Tstar, fun_T
+    real(R8) :: a, b, x, c, phi, dphi, diff, T_e
+    real(R8) :: I_e, f_s, u_s, T_s
+
+    status = 5
+    Gstar = 0d0; p_design = 0d0; rho_design = 0d0; p_shock = 0d0
+    h0_ = 0d0; Rgas = 0d0
+    do s = 1, nsc
+      h0_ = h0_ + BC_ci(s) * f_tabT( BC_T0,s,h_tab )
+      Rgas = Rgas + BC_ci(s) * Ri_tab(s)
+    enddo
+    Tlo = real(max(Tmin, 1), R8)
+    if (.not. (BC_T0 > Tlo)) then
+      status = 2
+      return
+    endif
+    if (BC_T0 > real(Tmax - 1, R8)) then
+      status = 6
+      return
+    endif
+    kmax = 0
+    Gmax = -1d0
+    do k = 0, nscan
+      Tc = Tlo + (BC_T0 - Tlo) * real(k, R8) / real(nscan, R8)
+      Gc = Mass_Flux ( Tc )
+      if (Gc > Gmax) then
+        Gmax = Gc
+        kmax = k
+      endif
+    enddo
+    if (kmax == 0 .or. kmax == nscan) then
+      status = 2
+      return
+    endif
+    Ta = Tlo + (BC_T0 - Tlo) * real(kmax - 1, R8) / real(nscan, R8)
+    Tb = Tlo + (BC_T0 - Tlo) * real(kmax + 1, R8) / real(nscan, R8)
+    Tc = Tb - gr * (Tb - Ta)
+    Td = Ta + gr * (Tb - Ta)
+    Gc = Mass_Flux ( Tc )
+    Gd = Mass_Flux ( Td )
+    do it = 1, max_golden
+      if (.not. (Tb - Ta > 1.0e-10_R8 * BC_T0)) exit
+      if (Gc > Gd) then
+        Tb = Td; Td = Tc; Gd = Gc
+        Tc = Tb - gr * (Tb - Ta)
+        Gc = Mass_Flux ( Tc )
+      else
+        Ta = Tc; Tc = Td; Gc = Gd
+        Td = Ta + gr * (Tb - Ta)
+        Gd = Mass_Flux ( Td )
+      endif
+    enddo
+    if (Tb - Ta > 1.0e-10_R8 * BC_T0) return
+    Tstar = 0.5d0 * (Ta + Tb)
+    Gstar = Mass_Flux ( Tstar )
+    if (g > (1d0 + band) * Gstar) then
+      status = 3
+      return
+    endif
+    call Design_Residual ( Tstar, phi, dphi, diff )
+    if (phi >= 0d0) then
+      T_e = Tstar
+      status = 1
+    else
+      call Design_Residual ( Tlo, phi, dphi, diff )
+      if (phi <= 0d0) then
+        status = 4
+        return
+      endif
+      a = Tlo
+      b = Tstar
+      x = 0.5d0 * BC_T0
+      if (.not. (x > a .and. x < b)) x = 0.5d0 * (a + b)
+      run = 0
+      do it = 1, max_steps
+        call Design_Residual ( x, phi, dphi, diff )
+        if (phi > 0d0) then
+          a = x
+        else if (phi < 0d0) then
+          b = x
+        else
+          T_e = x
+          status = 0
+          exit
+        endif
+        c = x - phi/dphi
+        if (diff < 1.d-9) then
+          if (c >= a .and. c <= b) then
+            T_e = c
+          else
+            T_e = x
+          endif
+          status = 0
+          exit
+        endif
+        if (b - a <= 4d0 * spacing(b)) then
+          T_e = x
+          status = 0
+          exit
+        endif
+        if (c > a .and. c < b .and. run < max_newton) then
+          x = c
+          run = run + 1
+        else
+          x = 0.5d0 * (a + b)
+          run = 0
+        endif
+      enddo
+      if (status == 5) return
+    endif
+    call Trapezoidal ( T_e, BC_T0, BC_ci, Rgas, fun_T )
+    p_design = BC_P0 / exp (fun_T)
+    rho_design = p_design / ( Rgas * T_e )
+    I_e = p_design + g * ( g / rho_design )
+    call Shock_Residual ( Tstar, f_s, u_s )
+    if (f_s >= 0d0) then
+      p_shock = p_design
+    else
+      a = Tstar
+      b = BC_T0
+      T_s = 0d0
+      do it = 1, max_shock
+        if (b - a <= 4d0 * spacing(b)) then
+          T_s = a
+          exit
+        endif
+        x = 0.5d0 * (a + b)
+        call Shock_Residual ( x, f_s, u_s )
+        if (f_s < 0d0) then
+          a = x
+        else if (f_s > 0d0) then
+          b = x
+        else
+          T_s = x
+          exit
+        endif
+      enddo
+      if (.not. (T_s > 0d0)) then
+        status = 5
+        return
+      endif
+      call Shock_Residual ( T_s, f_s, u_s )
+      p_shock = g * Rgas * T_s / u_s
+    endif
+
+  contains
+
+    function Mass_Flux ( T ) result ( G )
+      real(R8), intent(in) :: T
+      real(R8) :: G
+      integer  :: s
+      real(R8) :: h, p, rho, fun_T
+      h = 0d0
+      do s = 1, nsc
+        h = h + BC_ci(s) * f_tabT( T,s,h_tab )
+      enddo
+      call Trapezoidal ( T, BC_T0, BC_ci, Rgas, fun_T )
+      p = BC_p0 / exp (fun_T)
+      rho = p / ( Rgas * T )
+      G = rho * sqrt ( max ( 2d0 * (h0_ - h), 0d0 ) )
+    end function Mass_Flux
+
+    subroutine Design_Residual ( Sup_T, phi, dh0_Sup, diff_h0_ )
+      real(R8), intent(in)  :: Sup_T
+      real(R8), intent(out) :: phi, dh0_Sup, diff_h0_
+      integer  :: s
+      real(R8) :: hSup, cpSup, fun_T, Sup_p, Sup_rho, uSup, Sup_h0_, dpSup, duSup
+      hSup = 0d0
+      cpSup = 0d0
+      do s = 1, nsc
+        hSup = hSup + BC_ci(s) * f_tabT( Sup_T,s,h_tab )
+        cpSup = cpSup + BC_ci(s) * f_tabT( Sup_T,s,cp_tab )
+      enddo
+      call Trapezoidal ( Sup_T, BC_T0, BC_ci, Rgas, fun_T )
+      Sup_p = BC_P0 / exp (fun_T)
+      Sup_rho = Sup_p / ( Rgas * Sup_T )
+      uSup = g / Sup_rho
+      Sup_h0_ = hSup + 0.5d0 * uSup ** 2
+      diff_h0_ = abs(Sup_h0_-h0_)/abs(h0_)
+      dpSup = BC_P0 / exp (fun_T) * cpSup / (Rgas * Sup_T)
+      duSup = g * Rgas * (Sup_p - dpSup * Sup_T) / Sup_p**2
+      dh0_Sup = cpSup + uSup * duSup
+      phi = Sup_h0_ - h0_
+    end subroutine Design_Residual
+
+    subroutine Shock_Residual ( T, f, u )
+      real(R8), intent(in)  :: T
+      real(R8), intent(out) :: f, u
+      integer  :: s
+      real(R8) :: h
+      h = 0d0
+      do s = 1, nsc
+        h = h + BC_ci(s) * f_tabT( T,s,h_tab )
+      enddo
+      u = sqrt ( max ( 2d0 * (h0_ - h), 0d0 ) )
+      f = g * Rgas * T + g * u**2 - I_e * u
+    end subroutine Shock_Residual
+
+  end subroutine Nozzle_Design_State
+
+
+  !> The open direction tokens into the alpha/beta columns, as MOSE_open parse_dir_tok: a number (radians) is kept as
+  !> it is, the word 'normal' becomes the token DIR_NORMAL = huge(1.0). The closures read the token at every call
+  !> (MOSE_open 80df4ec for the 405, fc8beac and b8aef2f for 401-404 and 407): both 'normal', the gas enters along the
+  !> normal of the face; one 'normal', that angle is the one of the normal; explicit 0, 0 is the +x direction (a direction
+  !> parallel to the face gives the normal).
   subroutine Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
     implicit none
     type(MOSE_bc_type), intent(inout) :: bc
     character(len=*),   intent(in)    :: alpha_tok, beta_tok
     integer,            intent(in)    :: open_type
 
-    ! MOSE_open parse_dir_tok + Compute_Inflow_Direction: each component is either an explicit angle
-    ! (radians, used as it is) or the token 'normal', the angle of the face normal; the two are independent
-    ! (mixing is allowed). 'normal' needs the metrics, so it is flagged here and Resolve_Open_BC_Direction
-    ! decides per record: both 'normal' on a subsonic/mass-flux closure stay 0, 0 (the closure's own rule),
-    ! the other cases are resolved there.
     bc%alpha_from_normal = Is_Normal_Token ( alpha_tok )
     bc%beta_from_normal  = Is_Normal_Token ( beta_tok )
-    bc%alpha = 0.0d0
-    bc%beta  = 0.0d0
-    if (.not. bc%alpha_from_normal) bc%alpha = Parse_Angle_Token ( alpha_tok, open_type )
-    if (.not. bc%beta_from_normal)  bc%beta  = Parse_Angle_Token ( beta_tok,  open_type )
+    if (bc%alpha_from_normal) then
+      bc%alpha = DIR_NORMAL
+    else
+      bc%alpha = Parse_Angle_Token ( alpha_tok, open_type )
+    end if
+    if (bc%beta_from_normal) then
+      bc%beta = DIR_NORMAL
+    else
+      bc%beta = Parse_Angle_Token ( beta_tok, open_type )
+    end if
 
   end subroutine Set_Inflow_Direction
 

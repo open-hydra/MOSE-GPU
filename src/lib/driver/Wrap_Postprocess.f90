@@ -24,6 +24,7 @@ contains
     use MOSE_Mod_Probes
     use MOSE_Lib_Interpolation
     use MOSE_Lib_RotatingFrame, only: RF_Torque_Walls
+    use MOSE_Lib_Newstate, only: Report_Negative_Turbulence
     use MOSE_Mod_MPI, only: mpi_is_root
     use MOSE_Lib_Multirate_Base, only: obj_mr, mr_output_landed
 
@@ -62,6 +63,9 @@ contains
 
     ! END OF SIMULATION
     if ( simulation%config%TODO == 3 ) then
+
+      ! Negative turbulence variables after a stage, over the run (MOSE_open 1.0.0; collective, once)
+      call Report_Negative_Turbulence ()
 
       if (mpi_is_root) then
         ! Residual history

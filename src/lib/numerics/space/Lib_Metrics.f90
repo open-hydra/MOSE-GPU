@@ -763,6 +763,13 @@ contains
   end subroutine Yn_Connection
 
 
+  !> Ghost cells behind an extrapolated face (every type but connections and symmetry): the ghost nodes are extrapolated
+  !> linearly, N(-g) = 2 N(-g+1) - N(-g+2), from the face and the first node line (MOSE_open cc4caf1, 8/10/2026): both
+  !> ghost layers take the edge of the first cell across the face, no node past the first cell is read, and the first
+  !> layer is centred at 2 x_f - x_1. The cubic rule of before, 3 N(-g+1) - 3 N(-g+2) + N(-g+3), made the first ghost cell
+  !> e1 (2 - r) long (r the ratio of the second cell to the first), zero at r = 2. The 2-D axisymmetric wedge rotates the
+  !> cell (exact); 1-D copies the cell. The checks of MOSE_open on these cells (sign and size, cc4caf1, b7da7a3, 1736750)
+  !> only stop a run on a bad mesh and are not ported.
   subroutine BC_Extrapolate_Metrics( Im, Jm, Km, Fm, blk, Mg, dlg, volg )
 
     implicit none
@@ -777,17 +784,17 @@ contains
 
     select case (Fm)
       case(1)
-        do g = 0, gc
+        do g = 0, 1
           N1(g)%c = blk % node (Im+g-1,Jm-1,Km-1) % c
           N2(g)%c = blk % node (Im+g-1,Jm-1,Km  ) % c
           N3(g)%c = blk % node (Im+g-1,Jm  ,Km-1) % c
           N4(g)%c = blk % node (Im+g-1,Jm  ,Km  ) % c
         enddo
         do g = -1, -gc, -1
-          N1(g)%c = 3d0*N1(g+1)%c - 3d0*N1(g+2)%c + N1(g+3)%c
-          N2(g)%c = 3d0*N2(g+1)%c - 3d0*N2(g+2)%c + N2(g+3)%c
-          N3(g)%c = 3d0*N3(g+1)%c - 3d0*N3(g+2)%c + N3(g+3)%c
-          N4(g)%c = 3d0*N4(g+1)%c - 3d0*N4(g+2)%c + N4(g+3)%c
+          N1(g)%c = 2d0*N1(g+1)%c - N1(g+2)%c
+          N2(g)%c = 2d0*N2(g+1)%c - N2(g+2)%c
+          N3(g)%c = 2d0*N3(g+1)%c - N3(g+2)%c
+          N4(g)%c = 2d0*N4(g+1)%c - N4(g+2)%c
           call Compute_Metric_Tensor ( N1(g), N2(g), N3(g), N4(g), N1(g+1), N2(g+1), N3(g+1), N4(g+1), &
                                        blk % M(Im+g, Jm, Km), blk % dl(Im+g, Jm, Km), blk % vol(Im+g, Jm, Km))
           Mg(-g)   = blk % M(Im+g, Jm, Km)
@@ -796,17 +803,17 @@ contains
         enddo
         
       case(2)
-        do g = 0, -gc, -1
+        do g = 0, -1, -1
           N5(g)%c = blk % node (Im+g,Jm-1,Km-1) % c
           N6(g)%c = blk % node (Im+g,Jm-1,Km  ) % c
           N7(g)%c = blk % node (Im+g,Jm  ,Km-1) % c
           N8(g)%c = blk % node (Im+g,Jm  ,Km  ) % c
         enddo
         do g = 1, gc
-          N5(g)%c = 3d0*N5(g-1)%c - 3d0*N5(g-2)%c + N5(g-3)%c
-          N6(g)%c = 3d0*N6(g-1)%c - 3d0*N6(g-2)%c + N6(g-3)%c
-          N7(g)%c = 3d0*N7(g-1)%c - 3d0*N7(g-2)%c + N7(g-3)%c
-          N8(g)%c = 3d0*N8(g-1)%c - 3d0*N8(g-2)%c + N8(g-3)%c
+          N5(g)%c = 2d0*N5(g-1)%c - N5(g-2)%c
+          N6(g)%c = 2d0*N6(g-1)%c - N6(g-2)%c
+          N7(g)%c = 2d0*N7(g-1)%c - N7(g-2)%c
+          N8(g)%c = 2d0*N8(g-1)%c - N8(g-2)%c
           call Compute_Metric_Tensor ( N5(g-1), N6(g-1), N7(g-1), N8(g-1), N5(g), N6(g), N7(g), N8(g), &
                                        blk % M(Im+g, Jm, Km), blk % dl(Im+g, Jm, Km), blk % vol(Im+g, Jm, Km))
           Mg(g)   = blk % M(Im+g, Jm, Km)
@@ -815,82 +822,42 @@ contains
         enddo
 
       case(3)
-        if ( blk % dim(2) > 2 ) then
-          do g = 0, gc
-            N1(g)%c = blk % node (Im-1,Jm+g-1,Km-1) % c
-            N2(g)%c = blk % node (Im-1,Jm+g-1,Km  ) % c
-            N5(g)%c = blk % node (Im  ,Jm+g-1,Km-1) % c
-            N6(g)%c = blk % node (Im  ,Jm+g-1,Km  ) % c
-          enddo
-          do g = -1, -gc, -1
-            N1(g)%c = 3d0*N1(g+1)%c - 3d0*N1(g+2)%c + N1(g+3)%c
-            N2(g)%c = 3d0*N2(g+1)%c - 3d0*N2(g+2)%c + N2(g+3)%c
-            N5(g)%c = 3d0*N5(g+1)%c - 3d0*N5(g+2)%c + N5(g+3)%c
-            N6(g)%c = 3d0*N6(g+1)%c - 3d0*N6(g+2)%c + N6(g+3)%c
-            call Compute_Metric_Tensor ( N1(g), N2(g), N1(g+1), N2(g+1), N5(g), N6(g), N5(g+1), N6(g+1), &
-                                         blk % M(Im, Jm+g, Km), blk % dl(Im, Jm+g, Km), blk % vol(Im, Jm+g, Km))
-            Mg(-g)   = blk % M(Im, Jm+g, Km)
-            dlg(-g)  = blk % dl(Im, Jm+g, Km)
-            volg(-g) = blk % vol(Im, Jm+g, Km)
-          enddo
-        else
-          do g = 0, 1
-            N1(g)%c = blk % node (Im-1,Jm+g-1,Km-1) % c
-            N2(g)%c = blk % node (Im-1,Jm+g-1,Km  ) % c
-            N5(g)%c = blk % node (Im  ,Jm+g-1,Km-1) % c
-            N6(g)%c = blk % node (Im  ,Jm+g-1,Km  ) % c
-          enddo
-          do g = -1, -gc, -1
-            N1(g)%c = 2d0*N1(g+1)%c - N1(g+2)%c
-            N2(g)%c = 2d0*N2(g+1)%c - N2(g+2)%c
-            N5(g)%c = 2d0*N5(g+1)%c - N5(g+2)%c
-            N6(g)%c = 2d0*N6(g+1)%c - N6(g+2)%c
-            call Compute_Metric_Tensor ( N1(g), N2(g), N1(g+1), N2(g+1), N5(g), N6(g), N5(g+1), N6(g+1), &
-                                         blk % M(Im, Jm+g, Km), blk % dl(Im, Jm+g, Km), blk % vol(Im, Jm+g, Km))
-            Mg(-g)   = blk % M(Im, Jm+g, Km)
-            dlg(-g)  = blk % dl(Im, Jm+g, Km)
-            volg(-g) = blk % vol(Im, Jm+g, Km)
-          enddo
-        endif
+        do g = 0, 1
+          N1(g)%c = blk % node (Im-1,Jm+g-1,Km-1) % c
+          N2(g)%c = blk % node (Im-1,Jm+g-1,Km  ) % c
+          N5(g)%c = blk % node (Im  ,Jm+g-1,Km-1) % c
+          N6(g)%c = blk % node (Im  ,Jm+g-1,Km  ) % c
+        enddo
+        do g = -1, -gc, -1
+          N1(g)%c = 2d0*N1(g+1)%c - N1(g+2)%c
+          N2(g)%c = 2d0*N2(g+1)%c - N2(g+2)%c
+          N5(g)%c = 2d0*N5(g+1)%c - N5(g+2)%c
+          N6(g)%c = 2d0*N6(g+1)%c - N6(g+2)%c
+          call Compute_Metric_Tensor ( N1(g), N2(g), N1(g+1), N2(g+1), N5(g), N6(g), N5(g+1), N6(g+1), &
+                                       blk % M(Im, Jm+g, Km), blk % dl(Im, Jm+g, Km), blk % vol(Im, Jm+g, Km))
+          Mg(-g)   = blk % M(Im, Jm+g, Km)
+          dlg(-g)  = blk % dl(Im, Jm+g, Km)
+          volg(-g) = blk % vol(Im, Jm+g, Km)
+        enddo
 
       case(4)
-        if ( blk % dim(2) > 2 ) then
-          do g = 0, -gc, -1
-            N3(g)%c = blk % node (Im-1,Jm+g,Km-1) % c
-            N4(g)%c = blk % node (Im-1,Jm+g,Km  ) % c
-            N7(g)%c = blk % node (Im  ,Jm+g,Km-1) % c
-            N8(g)%c = blk % node (Im  ,Jm+g,Km  ) % c
-          enddo
-          do g = 1, gc
-            N3(g)%c = 3d0*N3(g-1)%c - 3d0*N3(g-2)%c + N3(g-3)%c
-            N4(g)%c = 3d0*N4(g-1)%c - 3d0*N4(g-2)%c + N4(g-3)%c
-            N7(g)%c = 3d0*N7(g-1)%c - 3d0*N7(g-2)%c + N7(g-3)%c
-            N8(g)%c = 3d0*N8(g-1)%c - 3d0*N8(g-2)%c + N8(g-3)%c
-            call Compute_Metric_Tensor ( N3(g-1), N4(g-1), N3(g), N4(g), N7(g-1), N8(g-1), N7(g), N8(g), &
-                                         blk % M(Im, Jm+g, Km), blk % dl(Im, Jm+g, Km), blk % vol(Im, Jm+g, Km))
-            Mg(g)   = blk % M(Im, Jm+g, Km)
-            dlg(g)  = blk % dl(Im, Jm+g, Km)
-            volg(g) = blk % vol(Im, Jm+g, Km)
-          enddo
-        else
-          do g = 0, -1, -1
-            N3(g)%c = blk % node (Im-1,Jm+g,Km-1) % c
-            N4(g)%c = blk % node (Im-1,Jm+g,Km  ) % c
-            N7(g)%c = blk % node (Im  ,Jm+g,Km-1) % c
-            N8(g)%c = blk % node (Im  ,Jm+g,Km  ) % c
-          enddo
-          do g = 1, gc
-            N3(g)%c = 2d0*N3(g-1)%c - N3(g-2)%c
-            N4(g)%c = 2d0*N4(g-1)%c - N4(g-2)%c
-            N7(g)%c = 2d0*N7(g-1)%c - N7(g-2)%c
-            N8(g)%c = 2d0*N8(g-1)%c - N8(g-2)%c
-            call Compute_Metric_Tensor ( N3(g-1), N4(g-1), N3(g), N4(g), N7(g-1), N8(g-1), N7(g), N8(g), &
-                                         blk % M(Im, Jm+g, Km), blk % dl(Im, Jm+g, Km), blk % vol(Im, Jm+g, Km))
-            Mg(g)   = blk % M(Im, Jm+g, Km)
-            dlg(g)  = blk % dl(Im, Jm+g, Km)
-            volg(g) = blk % vol(Im, Jm+g, Km)
-          enddo
-        endif
+        do g = 0, -1, -1
+          N3(g)%c = blk % node (Im-1,Jm+g,Km-1) % c
+          N4(g)%c = blk % node (Im-1,Jm+g,Km  ) % c
+          N7(g)%c = blk % node (Im  ,Jm+g,Km-1) % c
+          N8(g)%c = blk % node (Im  ,Jm+g,Km  ) % c
+        enddo
+        do g = 1, gc
+          N3(g)%c = 2d0*N3(g-1)%c - N3(g-2)%c
+          N4(g)%c = 2d0*N4(g-1)%c - N4(g-2)%c
+          N7(g)%c = 2d0*N7(g-1)%c - N7(g-2)%c
+          N8(g)%c = 2d0*N8(g-1)%c - N8(g-2)%c
+          call Compute_Metric_Tensor ( N3(g-1), N4(g-1), N3(g), N4(g), N7(g-1), N8(g-1), N7(g), N8(g), &
+                                       blk % M(Im, Jm+g, Km), blk % dl(Im, Jm+g, Km), blk % vol(Im, Jm+g, Km))
+          Mg(g)   = blk % M(Im, Jm+g, Km)
+          dlg(g)  = blk % dl(Im, Jm+g, Km)
+          volg(g) = blk % vol(Im, Jm+g, Km)
+        enddo
 
       case(5)
         if ( ndir==1 ) then   ! 1D: the k ghost cells take the metrics of the boundary cell (MOSE_open)
@@ -945,17 +912,17 @@ contains
             volg(-g) = blk % vol(Im, Jm, Km+g)
           enddo         
         elseif (ndir==3) then
-          do g = 0, gc
+          do g = 0, 1
             N1(g)%c = blk % node (Im-1,Jm-1,Km+g-1) % c
             N3(g)%c = blk % node (Im-1,Jm  ,Km+g-1) % c
             N5(g)%c = blk % node (Im  ,Jm-1,Km+g-1) % c
             N7(g)%c = blk % node (Im  ,Jm  ,Km+g-1) % c
           enddo
           do g = -1, -gc, -1
-            N1(g)%c = 3d0*N1(g+1)%c - 3d0*N1(g+2)%c + N1(g+3)%c
-            N3(g)%c = 3d0*N3(g+1)%c - 3d0*N3(g+2)%c + N3(g+3)%c
-            N5(g)%c = 3d0*N5(g+1)%c - 3d0*N5(g+2)%c + N5(g+3)%c
-            N7(g)%c = 3d0*N7(g+1)%c - 3d0*N7(g+2)%c + N7(g+3)%c
+            N1(g)%c = 2d0*N1(g+1)%c - N1(g+2)%c
+            N3(g)%c = 2d0*N3(g+1)%c - N3(g+2)%c
+            N5(g)%c = 2d0*N5(g+1)%c - N5(g+2)%c
+            N7(g)%c = 2d0*N7(g+1)%c - N7(g+2)%c
             call Compute_Metric_Tensor ( N1(g), N1(g+1), N3(g), N3(g+1), N5(g), N5(g+1), N7(g), N7(g+1), &
                                          blk % M(Im, Jm, Km+g), blk % dl(Im, Jm, Km+g), blk % vol(Im, Jm, Km+g) )
             Mg(-g)   = blk % M(Im, Jm, Km+g)
@@ -1017,17 +984,17 @@ contains
             volg(g) = blk % vol(Im, Jm, Km+g)
           enddo         
         elseif (ndir==3) then
-          do g = 0, -gc, -1
+          do g = 0, -1, -1
             N2(g)%c = blk % node (Im-1,Jm-1,Km+g) % c
             N4(g)%c = blk % node (Im-1,Jm  ,Km+g) % c
             N6(g)%c = blk % node (Im  ,Jm-1,Km+g) % c
             N8(g)%c = blk % node (Im  ,Jm  ,Km+g) % c
           enddo
           do g = 1, gc
-            N2(g)%c = 3d0*N2(g-1)%c - 3d0*N2(g-2)%c + N2(g-3)%c
-            N4(g)%c = 3d0*N4(g-1)%c - 3d0*N4(g-2)%c + N4(g-3)%c
-            N6(g)%c = 3d0*N6(g-1)%c - 3d0*N6(g-2)%c + N6(g-3)%c
-            N8(g)%c = 3d0*N8(g-1)%c - 3d0*N8(g-2)%c + N8(g-3)%c
+            N2(g)%c = 2d0*N2(g-1)%c - N2(g-2)%c
+            N4(g)%c = 2d0*N4(g-1)%c - N4(g-2)%c
+            N6(g)%c = 2d0*N6(g-1)%c - N6(g-2)%c
+            N8(g)%c = 2d0*N8(g-1)%c - N8(g-2)%c
             call Compute_Metric_Tensor ( N2(g-1), N2(g), N4(g-1), N4(g), N6(g-1), N6(g), N8(g-1), N8(g), &
                                          blk % M(Im, Jm, Km+g), blk % dl(Im, Jm, Km+g), blk % vol(Im, Jm, Km+g) )
             Mg(g)   = blk % M(Im, Jm, Km+g)

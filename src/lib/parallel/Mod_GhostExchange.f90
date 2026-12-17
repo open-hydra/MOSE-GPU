@@ -205,6 +205,7 @@ module MOSE_Mod_GhostExchange
   public :: fill_bc_pg_normal
   public :: gather_P_to_root
   public :: gather_diagnostic_to_root
+  public :: exchange_velocity_gradient
   public :: mpi_io_barrier
 
 
@@ -1231,6 +1232,120 @@ contains
     call exchange_P_wait_send()
 #endif
   end subroutine exchange_ghost_P_wait_send
+
+
+
+  !> MOSE_open 1.0.0 exchange_velocity_gradient (864d2a9): the first ghost layer of the velocity gradient of the -RC
+  !> models (gv, 9 reals per cell, Lib_SpalartShur gv_f) behind the faces between blocks of different ranks takes the
+  !> gradient of the source cell of the record, by message: 9 reals per entry of the lists of the ghost exchange (same
+  !> order of the entries per peer rank as the P exchange), host-staged, its own tags (50000 + rank), blocking. The
+  !> gradient is a tensor in Cartesian components: copied whatever the orientation of the two blocks.
+  !> One caller thread (the -RC sources run in `!$omp single`, as the P exchange posts).
+  subroutine exchange_velocity_gradient ( gv, ncw )
+    use MOSE_Global_m, only: gc
+    use MOSE_Field_m, only: dboff, dpi, dpj
+#ifdef USE_MPI
+    use mpi
+#endif
+    implicit none
+    integer,  intent(in)    :: ncw
+    real(R8), intent(inout) :: gv(ncw, 9)
+    ! Local
+    real(R8), allocatable, save :: gsb(:), grb(:)
+    integer,  allocatable, save :: sreq(:), rreq(:)
+    integer :: ns, nr, nsr, nrr, r, ierr, pos, nb
+
+    if (mpi_size_ <= 1) return
+#ifdef USE_MPI
+    ns = ghost_sched%n_send; nr = ghost_sched%n_recv
+    if (ns == 0 .and. nr == 0) return
+    nsr = ghost_sched%n_send_ranks; nrr = ghost_sched%n_recv_ranks
+    nb = size(dboff)
+    if (.not. allocated(gsb)) then
+      allocate ( gsb(9*max(ns,1)), grb(9*max(nr,1)), sreq(max(nsr,1)), rreq(max(nrr,1)) )
+      gsb = 0.0_R8; grb = 0.0_R8
+      !$acc enter data copyin(gsb, grb)
+    end if
+
+    do r = 1, nrr
+      pos = 9*(ghost_sched%recv_groups(r)%offset - 1) + 1
+      call MPI_IRECV ( grb(pos), 9*ghost_sched%recv_groups(r)%count, MPI_DOUBLE_PRECISION, &
+                       ghost_sched%recv_groups(r)%rank, ghost_sched%recv_groups(r)%rank + 50000, MPI_COMM_WORLD, &
+                       rreq(r), ierr )
+      call check_mpi_error(ierr)
+    end do
+    if (ns > 0) then
+      call gv_pack_all ( gv, ncw, dboff, dpi, dpj, nb, ns, gsb, ghost_sched%send_b, &
+                         ghost_sched%send_is, ghost_sched%send_js, ghost_sched%send_ks )
+      !$acc update self(gsb)
+    end if
+    do r = 1, nsr
+      pos = 9*(ghost_sched%send_groups(r)%offset - 1) + 1
+      call MPI_ISEND ( gsb(pos), 9*ghost_sched%send_groups(r)%count, MPI_DOUBLE_PRECISION, &
+                       ghost_sched%send_groups(r)%rank, mpi_rank_ + 50000, MPI_COMM_WORLD, sreq(r), ierr )
+      call check_mpi_error(ierr)
+    end do
+    if (nrr > 0) then
+      call MPI_WAITALL ( nrr, rreq, MPI_STATUSES_IGNORE, ierr )
+      call check_mpi_error(ierr)
+    end if
+    if (nr > 0) then
+      !$acc update device(grb)
+      call gv_unpack_all ( gv, ncw, dboff, dpi, dpj, nb, nr, grb, ghost_sched%recv_b, &
+                           ghost_sched%recv_id, ghost_sched%recv_jd, ghost_sched%recv_kd, &
+                           ghost_sched%recv_di, ghost_sched%recv_dj, ghost_sched%recv_dk )
+    end if
+    if (nsr > 0) then
+      call MPI_WAITALL ( nsr, sreq, MPI_STATUSES_IGNORE, ierr )
+      call check_mpi_error(ierr)
+    end if
+#endif
+  end subroutine exchange_velocity_gradient
+
+
+  !> exchange_velocity_gradient: the gradient of the donor face cell of every send entry into the buffer.
+  subroutine gv_pack_all ( gv, ncw, dboff, dpi, dpj, nb, ns, sbuf, sb, sis, sjs, sks )
+    use MOSE_Global_m, only: gc
+    implicit none
+    integer,  intent(in)    :: ncw, nb, ns
+    real(R8), intent(in)    :: gv(ncw, 9)
+    real(R8), intent(inout) :: sbuf(9*ns)
+    integer,  intent(in)    :: dboff(nb), dpi(nb), dpj(nb)
+    integer,  intent(in)    :: sb(ns), sis(ns), sjs(ns), sks(ns)
+    integer :: i, s, bq, row
+
+    !$acc parallel loop gang vector collapse(2) present(gv, sbuf, sb, sis, sjs, sks, dboff, dpi, dpj) private(bq, row)
+    do i = 1, ns
+    do s = 1, 9
+      bq  = sb(i)
+      row = dboff(bq) + (sis(i)+gc-1) + (sjs(i)+gc-1)*dpi(bq) + (sks(i)+gc-1)*dpi(bq)*dpj(bq) + 1
+      sbuf(9*(i-1) + s) = gv(row, s)
+    end do
+    end do
+  end subroutine gv_pack_all
+
+
+  !> exchange_velocity_gradient: the buffer into the first ghost cell behind the receiver face cell of every recv entry.
+  subroutine gv_unpack_all ( gv, ncw, dboff, dpi, dpj, nb, nr, rbuf, rb, rid, rjd, rkd, rdi, rdj, rdk )
+    use MOSE_Global_m, only: gc
+    implicit none
+    integer,  intent(in)    :: ncw, nb, nr
+    real(R8), intent(inout) :: gv(ncw, 9)
+    real(R8), intent(in)    :: rbuf(9*nr)
+    integer,  intent(in)    :: dboff(nb), dpi(nb), dpj(nb)
+    integer,  intent(in)    :: rb(nr), rid(nr), rjd(nr), rkd(nr), rdi(nr), rdj(nr), rdk(nr)
+    integer :: i, s, bq, row
+
+    !$acc parallel loop gang vector collapse(2) present(gv, rbuf, rb, rid, rjd, rkd, rdi, rdj, rdk, dboff, dpi, dpj) &
+    !$acc&   private(bq, row)
+    do i = 1, nr
+    do s = 1, 9
+      bq  = rb(i)
+      row = dboff(bq) + (rid(i)-rdi(i)+gc-1) + (rjd(i)-rdj(i)+gc-1)*dpi(bq) + (rkd(i)-rdk(i)+gc-1)*dpi(bq)*dpj(bq) + 1
+      gv(row, s) = rbuf(9*(i-1) + s)
+    end do
+    end do
+  end subroutine gv_unpack_all
 
 
   !> Pack the P send buffer ON DEVICE from the resident P, then (when CUDA-

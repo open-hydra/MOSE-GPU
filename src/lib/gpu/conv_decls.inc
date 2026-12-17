@@ -1,6 +1,7 @@
     ! ===== inlined-physics locals (conv_decls.inc) =====
     real(R8) :: l0, l1, l2, lm, lp, beta_order, idl0, idl1, idl2
     real(R8) :: slope0, slope1, slope2, slopel, sloper, xx, yy, mm
+    real(R8) :: bxl, byl, bxr, byr   ! bounds of the limited slopes (MOSE_open 1836d7d)
     real(R8) :: Prim1(NPRIM_DEV), Prim4(NPRIM_DEV)
     real(R8) :: rotot1, Rtot1, rotot4, Rtot4, a1, a4, irotot1, irotot4
     real(R8) :: T1d, T4d, Tdiffd, cpd, cpi, gamd

@@ -39,7 +39,7 @@ contains
     use MOSE_Types_m
     use MOSE_IO_RANS, only: obj_rans
     use MOSE_Mod_MPI, only: is_local_block
-    use MOSE_Global_m, only: ROTATING_FRAME
+    use MOSE_Global_m, only: ROTATING_FRAME, sst_dd_c
     use MOSE_Lib_RotatingFrame, only: obj_rot
     use MOSE_Lib_SpalartShur, only: RC_Prepare
     use MOSE_Lib_Multirate_Base, only: mr_block_active, mr_nbox, mr_get_box, mr_dt_sel, mr_list_on, mrcl, obj_mr
@@ -61,16 +61,29 @@ contains
                           ROTATING_FRAME, obj_rot % Omega_vec, domain % blk(b) % dim )
       end do
     else if ( mr_list_on() ) then   ! a list level of a multirate stage: one launch over the level's cells of every block
-      if ( mrcl(obj_mr%lcur)%n > 0 ) &
+      if ( mrcl(obj_mr%lcur)%n > 0 ) then
+        if ( sst_dd_c(1) > 0 ) then   ! sst-dilatation-dissipation: its twin
+        call SST_DD_List ( mrcl(obj_mr%lcur)%ijk, mrcl(obj_mr%lcur)%bo, mrcl(obj_mr%lcur)%pp, mrcl(obj_mr%lcur)%met, &
+                           mrcl(obj_mr%lcur)%vol, mrcl(obj_mr%lcur)%wd, mrcl(obj_mr%lcur)%n, mr_dt_sel(), &
+                           obj_rans % point_implicit, obj_rans % k_energy_coupling, ROTATING_FRAME, obj_rot % Omega_vec )
+        else
         call SST_List ( mrcl(obj_mr%lcur)%ijk, mrcl(obj_mr%lcur)%bo, mrcl(obj_mr%lcur)%pp, mrcl(obj_mr%lcur)%met, &
                         mrcl(obj_mr%lcur)%vol, mrcl(obj_mr%lcur)%wd, mrcl(obj_mr%lcur)%n, mr_dt_sel(), &
                         obj_rans % point_implicit, obj_rans % k_energy_coupling, ROTATING_FRAME, obj_rot % Omega_vec )
+        end if
+      end if
     else
     do b = 1, domain % nb
       if ( .not. ( is_local_block(b) ) ) cycle
       if ( .not. mr_block_active(b) ) cycle   ! multirate stage: the boxes of the stage's level, its cells only
       do ib = 1, mr_nbox(b)
         call mr_get_box ( b, ib, domain%blk(b)%dim, lo, hi )
+        if ( sst_dd_c(1) > 0 ) then   ! sst-dilatation-dissipation: its twin
+        call SST_DD_Blk ( SSTPASS, domain % blk(b) % r, domain % blk(b) % m_f, domain % blk(b) % vol, &
+                          domain % blk(b) % yn, domain % blk(b) % rho_c, domain % blk(b) % mil_c, &
+                          domain % blk(b) % dtlocal, obj_rans % point_implicit, obj_rans % k_energy_coupling, &
+                          ROTATING_FRAME, obj_rot % Omega_vec, domain % blk(b) % dim, lo, hi, mr_dt_sel() )
+        else
         call SST_Blk ( SSTPASS,                  &
                            domain % blk(b) % r,      &
                            domain % blk(b) % m_f,    &
@@ -83,6 +96,7 @@ contains
                            ROTATING_FRAME,           &
                            obj_rot % Omega_vec,      &
                            domain % blk(b) % dim, lo, hi, mr_dt_sel() )
+        end if
       end do
     end do
     end if
@@ -203,13 +217,125 @@ contains
   end subroutine SST_List
 
 
-  !> The -RC twin (MOSE_RC_KERNEL): the stored gradient and the correction factor fr1 on the production.
+  !> The sst-dilatation-dissipation twin of SST_Blk (MOSE_SSTDD_KERNEL, MOSE_open 9c25457): the destruction coefficients
+  !> beta* (1 + xi F(Mt)) and max(beta - beta* xi F(Mt), 0). SST_Blk keeps its code and its bits.
+  subroutine SST_DD_Blk ( SSTARG, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, pimp, &
+                           k_energy_coupling, rotating_frame, omega_vec, n, lo, hi, hsel )
+    use MOSE_Global_m
+    use MOSE_Mod_Fluid, only: Strain_Tensor, Vorticity_Vector, Vorticity_Tensor
+    use FLINT_Lib_ThermoTransport_dev, only: f_ss_dev
+    use MOSE_Field_m, only: P_flat, R_flat, ncell_total, field_block_index_params, rho_c_f, mil_c_f, Rg_c_f
+
+    implicit none
+    integer, intent(in) :: n(3)
+    integer, intent(in) :: b
+    integer, intent(in) :: lo(3), hi(3)   ! the cells: the whole block, or a box of a multirate stage
+    real(kind=8), intent(in) :: hsel      ! > 0: only the cells with dtl == hsel (a multirate level); else all
+    integer :: boff, pi, pj
+    real(kind=8), dimension(nprim, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(inout) :: Res
+    real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric
+    real(kind=8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Volume, WDist
+    real(kind=8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: rho_c, mil_c
+    real(kind=8), dimension(n(1), n(2), n(3)), intent(in) :: dtl   !< local time step (point-implicit destruction)
+    logical, intent(in) :: pimp
+    real(kind=8) :: fk_, fw_
+    logical, intent(in) :: k_energy_coupling, rotating_frame
+    real(kind=8), intent(in) :: omega_vec(3)
+    ! Local (per cell, fixed-size)
+    integer      :: i, j, k, a, c
+    real(kind=8) :: rho, mil, kap, ome, dist, Gtmp(3,3), Gradvel(3,3), Divel
+    real(kind=8) :: Sij(3,3), S, S2, Wij(3,3), O, O2, mi_t, F(2)
+    real(kind=8) :: vort(3), Grw(2,3), Grad(2,3), gradk_c(3), gradw_c(3)
+    real(kind=8) :: Prod(2), dkDotdw, Diff, beta, gamma, Diss(2), Source(2)
+    real(kind=8) :: sum_im, sum_ip, sum_jm, sum_jp, sum_km, sum_kp
+    real(kind=8) :: Fdd, Mach_t, bstar_c, beta_c, rhoi_(nsc)   ! sst-dilatation-dissipation
+    ! Dims as scalars -- a dummy array referenced inside the acc region
+    ! is implicitly copy()d per launch (upload+download+sync); scalars ride the
+    ! launch parameters for free.
+    integer :: nb1_, nb2_, nb3_, lo1_, hi1_, lo2_, hi2_, lo3_, hi3_
+    real(kind=8) :: ov1_, ov2_, ov3_, hsel_
+    nb1_ = n(1); nb2_ = n(2); nb3_ = n(3)
+    lo1_ = lo(1); hi1_ = hi(1); lo2_ = lo(2); hi2_ = hi(2); lo3_ = lo(3); hi3_ = hi(3); hsel_ = hsel
+    ov1_ = omega_vec(1); ov2_ = omega_vec(2); ov3_ = omega_vec(3)
+
+    call field_block_index_params(b, boff, pi, pj)
+    !$acc data copy(Res) copyin(Metric, Volume, WDist, rho_c, mil_c, dtl)
+    !$acc parallel loop collapse(3) gang vector async(mr_q) &
+    !$acc&  present(P_flat, R_flat, Rg_c_f, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
+    !$acc&  private(Gtmp, Gradvel, Sij, Wij, vort, Grw, Grad, gradk_c, gradw_c, &
+    !$acc&          Prod, Diss, Source, F, rhoi_)
+    do k = lo3_, hi3_
+    do j = lo2_, hi2_
+    do i = lo1_, hi1_
+      if ( hsel_ > 0.0d0 ) then
+        if ( dtl(i,j,k) /= hsel_ ) cycle
+      end if
+
+#define MOSE_SSTDD_KERNEL
+#include "sst_body.inc"
+#undef MOSE_SSTDD_KERNEL
+
+    end do
+    end do
+    end do
+    !$acc end data
+
+  end subroutine SST_DD_Blk
+
+  !> The sst-dilatation-dissipation twin of SST_List (MOSE_SSTDD_KERNEL).
+  subroutine SST_DD_List ( ijk, bo, pp, gmet, gvol, gwd, ne, dtlev, pimp, k_energy_coupling, rotating_frame, omega_vec )
+    use MOSE_Lib_Multirate_Base, only: mr_q
+    use MOSE_Global_m
+    use MOSE_Mod_Fluid, only: Strain_Tensor, Vorticity_Vector, Vorticity_Tensor
+    use FLINT_Lib_ThermoTransport_dev, only: f_ss_dev
+    use MOSE_Field_m, only: P_flat, R_flat, ncell_total, rho_c_f, mil_c_f, Rg_c_f
+    implicit none
+    integer,      intent(in) :: ne, ijk(3, ne), bo(ne), pp(2, ne)
+    real(kind=8), intent(in) :: gmet(3, 3, ne), gvol(ne), gwd(ne), dtlev
+    logical,      intent(in) :: pimp, k_energy_coupling, rotating_frame
+    real(kind=8), intent(in) :: omega_vec(3)
+    integer      :: e, i, j, k, a, c, boff, pi, pj
+    real(kind=8) :: fk_, fw_
+    real(kind=8) :: rho, mil, kap, ome, dist, Gtmp(3,3), Gradvel(3,3), Divel
+    real(kind=8) :: Sij(3,3), S, S2, Wij(3,3), O, O2, mi_t, F(2)
+    real(kind=8) :: vort(3), Grw(2,3), Grad(2,3), gradk_c(3), gradw_c(3)
+    real(kind=8) :: Prod(2), dkDotdw, Diff, beta, gamma, Diss(2), Source(2)
+    real(kind=8) :: sum_im, sum_ip, sum_jm, sum_jp, sum_km, sum_kp
+    real(kind=8) :: Fdd, Mach_t, bstar_c, beta_c, rhoi_(nsc)   ! sst-dilatation-dissipation
+    real(kind=8) :: ov1_, ov2_, ov3_, dtl_
+    ov1_ = omega_vec(1); ov2_ = omega_vec(2); ov3_ = omega_vec(3); dtl_ = dtlev
+#  define Metric(a_,c_,i_,j_,k_) gmet(a_,c_,e)
+#  define Volume(i_,j_,k_) gvol(e)
+#  define WDist(i_,j_,k_) gwd(e)
+#  define dtl(i_,j_,k_) dtl_
+    !$acc parallel loop gang vector async(mr_q) present(P_flat, R_flat, Rg_c_f, rho_c_f, mil_c_f, ijk, bo, pp, gmet, gvol, gwd) &
+    !$acc&  private(i, j, k, boff, pi, pj, Gtmp, Gradvel, Sij, Wij, vort, Grw, Grad, gradk_c, gradw_c, &
+    !$acc&          Prod, Diss, Source, F, rhoi_)
+    do e = 1, ne
+      i = ijk(1,e); j = ijk(2,e); k = ijk(3,e)
+      boff = bo(e); pi = pp(1,e); pj = pp(2,e)
+
+#define MOSE_SSTDD_KERNEL
+#include "sst_body.inc"
+#undef MOSE_SSTDD_KERNEL
+
+    end do
+#  undef Metric
+#  undef Volume
+#  undef WDist
+#  undef dtl
+  end subroutine SST_DD_List
+
+
+  !> The -RC twin (MOSE_RC_KERNEL): the stored gradient and the correction factor fr1 on the production; it carries the
+  !> sst-dilatation-dissipation code too (sst_body.inc, MOSE_RC_KERNEL or MOSE_SSTDD_KERNEL).
   subroutine SST_RC_Blk ( SSTARG, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, pimp, &
                            k_energy_coupling, rotating_frame, omega_vec, n)
     use MOSE_Global_m
     use MOSE_Mod_Fluid, only: Strain_Tensor, Vorticity_Vector, Vorticity_Tensor
+    use FLINT_Lib_ThermoTransport_dev, only: f_ss_dev
     use MOSE_Lib_SpalartShur, only: gv_f, rc1_f, rc2_f
-    use MOSE_Field_m, only: P_flat, R_flat, ncell_total, field_block_index_params, rho_c_f, mil_c_f
+    use MOSE_Field_m, only: P_flat, R_flat, ncell_total, field_block_index_params, rho_c_f, mil_c_f, Rg_c_f
 
     implicit none
     integer, intent(in) :: n(3)
@@ -225,13 +351,14 @@ contains
     logical, intent(in) :: k_energy_coupling, rotating_frame
     real(kind=8), intent(in) :: omega_vec(3)
     ! Local (per cell, fixed-size)
-    real(kind=8) :: rstar, Drc, rtilde, frot, fr1   ! SST-RC (Smirnov & Menter 2009)
+    real(kind=8) :: rc1, Drc, rtilde, frot, fr1   ! SST-RC (Smirnov & Menter 2009)
     integer      :: i, j, k, a, c
     real(kind=8) :: rho, mil, kap, ome, dist, Gtmp(3,3), Gradvel(3,3), Divel
     real(kind=8) :: Sij(3,3), S, S2, Wij(3,3), O, O2, mi_t, F(2)
     real(kind=8) :: vort(3), Grw(2,3), Grad(2,3), gradk_c(3), gradw_c(3)
     real(kind=8) :: Prod(2), dkDotdw, Diff, beta, gamma, Diss(2), Source(2)
     real(kind=8) :: sum_im, sum_ip, sum_jm, sum_jp, sum_km, sum_kp
+    real(kind=8) :: Fdd, Mach_t, bstar_c, beta_c, rhoi_(nsc)   ! sst-dilatation-dissipation
     ! Dims as scalars -- a dummy array referenced inside the acc region
     ! is implicitly copy()d per launch (upload+download+sync); scalars ride the
     ! launch parameters for free.
@@ -243,9 +370,9 @@ contains
     call field_block_index_params(b, boff, pi, pj)
     !$acc data copy(Res) copyin(Metric, Volume, WDist, rho_c, mil_c, dtl)
     !$acc parallel loop collapse(3) gang vector &
-    !$acc&  present(P_flat, R_flat, gv_f, rc1_f, rc2_f, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
+    !$acc&  present(P_flat, R_flat, Rg_c_f, gv_f, rc1_f, rc2_f, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
     !$acc&  private(Gtmp, Gradvel, Sij, Wij, vort, Grw, Grad, gradk_c, gradw_c, &
-    !$acc&          Prod, Diss, Source, F)
+    !$acc&          Prod, Diss, Source, F, rhoi_)
     do k = 1, n(3)
     do j = 1, n(2)
     do i = 1, n(1)
