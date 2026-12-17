@@ -11,12 +11,21 @@
             ! (bc_conn(1) = 0) takes the shock sensor of the owner's cell, read in P_flat at the partner cell with the partner
             ! block's row and plane lengths (bc_conn(2:4), Setup_Conn_Partner): the inputs and the order of the owner, so the
             ! two records of the face give one flux. The owner, 666 and 667 keep the sensor of their own cell (as MOSE_open)
+            ! An owner on another rank (bc_conn(2) = -1): its cell is the first ghost of the record and its six
+            ! neighbours are this cell, the second ghost and bc_pg(3:6), all of this stage; bc_conn(3) their order
             usep_ = 0; betap_ = beta_
             if ( bc_typ(idx) == 1 .and. ( sd_dev > 0 .or. SD_space_order ) ) then
               if ( bc_conn(1,idx) == 0 .and. bc_conn(2,idx) > 0 ) then
                 c0p_ = bc_conn(2,idx); s1_ = bc_conn(3,idx); s2_ = bc_conn(4,idx)
                 betap_ = SD_beta ( max(sd_dev,1), w(c0p_,np), w(c0p_-1,np), w(c0p_+1,np), w(c0p_-s1_,np), w(c0p_+s1_,np), &
                                    w(c0p_-s2_,np), w(c0p_+s2_,np) )
+                usep_ = 1
+              else if ( bc_conn(1,idx) == 0 .and. bc_conn(2,idx) < 0 ) then
+                c0p_ = boff + (Im+gc-1) + (Jm+gc-1)*pi + (Km+gc-1)*pi*pj + 1
+                s2_ = 1; if (Fm > 2) s2_ = pi; if (Fm > 4) s2_ = pi*pj
+                s1_ = merge ( -s2_, s2_, mod(Fm,2) == 1 )   ! outwards across the face
+                betap_ = SD_beta_remote ( max(sd_dev,1), bc_conn(3,idx), w(c0p_+s1_,np), w(c0p_,np), w(c0p_+2*s1_,np), &
+                                          bc_pg(np,3,idx), bc_pg(np,4,idx), bc_pg(np,5,idx), bc_pg(np,6,idx) )
                 usep_ = 1
               end if
             end if

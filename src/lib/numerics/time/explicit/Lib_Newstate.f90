@@ -166,6 +166,7 @@ contains
     use MOSE_Lib_IRS
     use MOSE_Mod_MPI, only: is_local_block
     use MOSE_Lib_IRS, only: IRS_apply
+    use MOSE_Lib_Multirate_Base, only: mr_q_async
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -188,6 +189,11 @@ contains
       !$omp end single
     end if
     !$omp single
+    ! this update is a synchronous launch: the boundary fluxes and the turbulence sources still on the stage queue are added
+    ! to R_flat first (Newstate_Conservative_blk runs on that queue, after them)
+    if ( mr_q_async() ) then
+      !$acc wait(mr_q)
+    end if
     do b = 1, domain % nb
       if ( .not. is_local_block(b) ) cycle
       call Newstate_Primitive_blk ( b, domain%blk(b)%dtlocal, domain%blk(b)%vol, domain%blk(b)%dim, &

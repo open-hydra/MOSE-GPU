@@ -81,6 +81,24 @@ contains
   end function SD_beta
 
 
+  !> The sensor of a cell on another rank, from the pressures the halo already brought (one flux per connection face,
+  !> bc_record_apply.inc): p of that cell and q(1:6) the candidates, 1 the cell of this rank across the face, 2 the cell
+  !> behind it (second ghost row), 3 to 6 its four neighbours along the face (bc_pg 3:6). src gives for each argument
+  !> i-1, i+1, j-1, j+1, k-1, k+1 of SD_beta, in the index directions of that cell's block, the candidate to take: base 8,
+  !> the digit of i-1 first (Setup_Conn_Partner). Same numbers in the same order as on the other rank: the same beta.
+  pure function SD_beta_remote ( id, src, p, q1, q2, q3, q4, q5, q6 ) result ( beta )
+    !$acc routine seq
+    implicit none
+    integer,  intent(in) :: id, src
+    real(R8), intent(in) :: p, q1, q2, q3, q4, q5, q6
+    real(R8) :: beta
+    real(R8) :: q(6)
+    q(1) = q1; q(2) = q2; q(3) = q3; q(4) = q4; q(5) = q5; q(6) = q6
+    beta = SD_beta ( id, p, q(iand(src,7)),           q(iand(ishft(src,-3),7)),  q(iand(ishft(src,-6),7)), &
+                            q(iand(ishft(src,-9),7)), q(iand(ishft(src,-12),7)), q(iand(ishft(src,-15),7)) )
+  end function SD_beta_remote
+
+
   pure function SD_Tramel(pmatrix) result(beta)
     !$acc routine seq
     use MOSE_Global_m

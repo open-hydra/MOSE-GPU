@@ -9,7 +9,7 @@ onto a closure of the GPU code.
 | MOSE type | Boundary | Notes |
 |---|---|---|
 | 0, 100 | no boundary condition | 100 marks the blanked faces of a chimera overlap |
-| 101, 201 | block connection | |
+| 101, 201 | block connection | the block across the face must have at least two cells in that direction: with one the run stops at set-up (MOSE 1.0.0 goes on with a warning). One flux per face, also between ranks |
 | 102 | chimera | the donors must be on the rank of the receiving block |
 | 200 | rotational periodicity | |
 | 300 | symmetry | |
@@ -22,6 +22,7 @@ onto a closure of the GPU code.
 | 405 | supersonic inlet | |
 | 406 | back-pressure outlet | |
 | 407 | inflow or outflow by the sign of the normal velocity | |
+| 408 | inlet, prescribed normal velocity and static temperature | |
 | 420 | nozzle inlet | |
 | 410 | mapped state from a time-varying file | ghost from the file at the stage time, turbulence columns included, connection flux, as MOSE_open |
 | 501 | manifold connection, mean state of one block face | one rank only; the form of MOSE 1.0.0 (groups of outlet and inlet faces joined by a plenum) stops the run |

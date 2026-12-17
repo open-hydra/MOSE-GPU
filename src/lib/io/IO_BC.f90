@@ -30,6 +30,8 @@ contains
       call Read_BCfile ( domain(m) % bc, domain(m) % nbound, domain(m) % n_bf, m )
       ! MOSE_open dialect: the records of type 200 against the rule of the type (MOSE_open Check_Rotational_Faces)
       call Check_Rotational_Faces_Open ( domain(m), m )
+      ! the connections (101, 201) to a block one cell thick across the face
+      call Check_Connection_Thickness ( domain(m), m )
 
       ! Block-to-rank map, second pass: now that the connection records are known the blocks
       ! go to the ranks by contiguity (before anything reads is_local_block on bc records).
@@ -155,6 +157,44 @@ contains
     end do
 
   end subroutine Check_Rotational_Faces_Open
+
+
+  !> The blocks across the connections (types 101 and 201, both dialects): a record takes its two
+  !> ghost cells from the first two cells of the block across the face, so that block needs at least gc = 2 cells in that
+  !> direction. With one cell the second ghost would be a ghost cell of that block: one this stage has not filled yet or has,
+  !> by the order of the records, or a read outside the block's data. The first such record stops the run at set-up, as
+  !> MOSE_open did (2e31d8a); MOSE_open 1.0.0 goes on with a warning and takes the only cell twice (9439d96): not ported.
+  subroutine Check_Connection_Thickness ( domain, level )
+    use MOSE_Mod_MPI,  only: mpi_abort_all
+    use MOSE_Global_m, only: MOSE_phase_prefix, gc
+    use IR_Precision,  only: str
+    implicit none
+    type(MOSE_domain_type), intent(in) :: domain
+    integer, intent(in)                :: level
+    ! Local
+    integer :: n, nd
+    character(len=64) :: bcn
+
+    do n = 1, domain % nbound
+      if ( domain % bc(n) % type /= 1 ) cycle
+      associate ( r => domain % bc(n) )
+        if ( r % bs < 1 .or. r % bs > domain % nb .or. r % fs < 1 .or. r % fs > 6 ) cycle   ! not this check's error
+        nd = domain % blk(r % bs) % dim((r % fs + 1) / 2)
+        if ( nd >= gc ) cycle
+        if ( level == 1 ) then
+          bcn = trim(MOSE_phase_prefix)//'bc.txt'
+        else
+          bcn = trim(MOSE_phase_prefix)//'bc'//trim(str(.true.,level))//'.txt'
+        end if
+        write(*,'(A,T35,A)') '   Boundary conditions', 'FAIL'
+        write(*,'(4X,3A,I0,6(A,I0),A)') '[ERROR] ', trim(bcn), ', connection record ', n, ' (block ', r % b, &
+          ', face ', r % f, '): block ', r % bs, ' across it has ', nd, ' cell across its face ', r % fs, &
+          ', fewer than the ', gc, ' a connection needs'
+        call mpi_abort_all ( 'STOP: boundary condition error (see above)' )
+      end associate
+    end do
+
+  end subroutine Check_Connection_Thickness
 
 
   !> Second pass of the block-to-rank partition, once the connection records are known

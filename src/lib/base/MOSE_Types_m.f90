@@ -115,7 +115,8 @@ module MOSE_Types_m
     integer, dimension(:), allocatable               :: bc_perm             ! sorted position i -> source bc(:) index (block-major,face-major; see Setup_BC_Device)
     ! One flux per connection face (MOSE_open 1.0.0 Pair_Connections / Connection_Fluxes): per sorted record, for the type-1
     ! records (101, 201) only, (1) 1 if the record owns the face (the CPU rule), (2) the flat index in P_flat of the partner
-    ! cell when its block is on this rank (0 otherwise), (3) the row length pi and (4) the plane length pi*pj of that block.
+    ! cell when its block is on this rank, (3) the row length pi and (4) the plane length pi*pj of that block; an owner on
+    ! another rank: (2) -1 and (3) the order of its cell's six neighbours among the values of the halo.
     ! The record that does not own the face reads the owner's shock sensor there (Setup_Conn_Partner, bc_record_apply.inc).
     integer, dimension(:,:), allocatable             :: bc_conn             ! (4, nbound)
     ! The gas entering through the 400 faces (MOSE_open 1.0.0 Note_400_Entering / Report_400_Entering_Lines): per sorted

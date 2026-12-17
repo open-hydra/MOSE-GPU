@@ -460,27 +460,29 @@ contains
   !> type-1 record: bc_conn(1) = 1 if it owns the face (the CPU rule: an even face against an odd one owns it, an odd face
   !> against an even one does not, otherwise the smaller key (b, f, k, j, i)); when the partner block is on this rank,
   !> bc_conn(2) = the flat index in P_flat of the partner cell, bc_conn(3:4) = the row and plane lengths of that block
-  !> (the six face neighbours of the cell read there as the owner reads them). A partner on another rank: bc_conn(2) = 0, the
-  !> record keeps the sensor of its own cell, and with a shock sensor the run says so at set-up (not yet conservative there).
+  !> (the six face neighbours of the cell read there as the owner reads them). An owner on another rank:
+  !> bc_conn(2) = -1 and bc_conn(3) = where the record finds the six neighbours of the owner's cell among the values the halo
+  !> already brings at every stage (remote_order): its own cell, its second ghost and the four cells along the face of
+  !> bc_pg(3:6). Nothing more is sent. MOSE_open sends the owner's flux instead (exchange_connection_flux): the same flux.
   !> Needs the field arena (field_block_index_params): called by Setup_Device_Residency.
   subroutine Setup_Conn_Partner ( domain )
     use MOSE_Types_m
     use MOSE_Global_m,           only: gc
-    use MOSE_Mod_MPI,            only: is_local_block, mpi_is_root
+    use MOSE_Mod_MPI,            only: is_local_block, mpi_is_root, block_owner
     use MOSE_Field_m,            only: field_block_index_params
     use MOSE_Lib_Shock_Detector, only: sd_dev
     use MOSE_Lib_Limiters,       only: SD_space_order
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     ! Local
-    integer :: i, s, nbnd, boffp, pip, pjp, nrem
+    integer :: i, s, nbnd, boffp, pip, pjp, nrem, nbad
     logical :: own
 
     if ( allocated(domain % bc_conn) ) return
     nbnd = domain % nbound
     allocate ( domain % bc_conn(4, max(nbnd,1)) )
     domain % bc_conn = 0
-    nrem = 0
+    nrem = 0; nbad = 0
     do i = 1, nbnd
       s = i
       if ( allocated(domain % bc_perm) ) s = domain % bc_perm(i)
@@ -500,14 +502,23 @@ contains
           domain % bc_conn(3,i) = pip
           domain % bc_conn(4,i) = pip*pjp
         else if ( .not. own ) then
-          nrem = nrem + 1
+          domain % bc_conn(3,i) = remote_order ( r % fs, r % d11, r % d12, r % d21, r % d22 )
+          if ( domain % bc_conn(3,i) > 0 ) domain % bc_conn(2,i) = -1
+        end if
+        ! the count is of the whole domain, the same on every rank
+        if ( .not. own .and. allocated(block_owner) ) then
+          if ( block_owner(r % b) /= block_owner(r % bs) ) then
+            nrem = nrem + 1
+            if ( remote_order ( r % fs, r % d11, r % d12, r % d21, r % d22 ) == 0 ) nbad = nbad + 1
+          end if
         end if
       end associate
     end do
     if ( nrem > 0 .and. ( sd_dev > 0 .or. SD_space_order ) .and. mpi_is_root ) then
-      write(*,'(A,I0,A)') ' [WARNING] connection faces with the shock sensor: ', nrem, ' records have the cell that owns the '// &
-        'face on another rank and keep the sensor of their own cell: the flux of those faces is not one flux (not conservative '// &
-        'there). Put the two blocks of each connection on one rank (INPUT/block_owner.txt) to have one flux.'
+      write(*,'(A,I0,A)') ' One flux on the connection faces between ranks: ', nrem, &
+        ' records take the shock sensor of the cell that owns the face from the halo'
+      if ( nbad > 0 ) write(*,'(A,I0,A)') ' [WARNING] ', nbad, ' of them have index directions (d11 d12 d21 d22) that are '// &
+        'not a permutation of the two directions of the face: they keep the sensor of their own cell (not conservative there)'
     end if
     !$acc enter data copyin(domain % bc_conn)
 
@@ -524,6 +535,36 @@ contains
         end if
       end do
     end function key_less
+
+    !> The six neighbours i-1, i+1, j-1, j+1, k-1, k+1 of the owner's cell, on face fs of its block, among the values of the
+    !> record that does not own the face (SD_beta_remote): 1 the cell of the record, 2 its second ghost, 3 to 6 the cells of
+    !> bc_pg(3:6), at -(d11,d12), +(d11,d12), -(d21,d22), +(d21,d22) from the owner's cell along the two directions of the
+    !> face in increasing order (exchange_Pg_pack). Base 8, i-1 first; 0 if the d are not a permutation of the directions.
+    pure integer function remote_order ( fs, d11, d12, d21, d22 )
+      integer, intent(in) :: fs, d11, d12, d21, d22
+      integer :: src(6), na, a(2), sh(2,3:6), m, side, n
+      na = ( fs + 1 ) / 2
+      a  = pack ( [ 1, 2, 3 ], [ 1, 2, 3 ] /= na )
+      src = 0
+      if ( mod(fs,2) == 1 ) then      ! the low face: the record lies before the owner's cell
+        src(2*na-1) = 1; src(2*na) = 2
+      else
+        src(2*na-1) = 2; src(2*na) = 1
+      end if
+      sh(:,3) = [ -d11, -d12 ]; sh(:,4) = [ d11, d12 ]; sh(:,5) = [ -d21, -d22 ]; sh(:,6) = [ d21, d22 ]
+      do n = 3, 6
+        do m = 1, 2
+          do side = 0, 1
+            if ( sh(m,n) == 2*side - 1 .and. sh(3-m,n) == 0 ) src(2*a(m)-1+side) = n
+          end do
+        end do
+      end do
+      remote_order = 0
+      if ( any ( src == 0 ) ) return
+      do n = 6, 1, -1
+        remote_order = 8*remote_order + src(n)
+      end do
+    end function remote_order
 
   end subroutine Setup_Conn_Partner
 
@@ -1209,7 +1250,7 @@ contains
                                  bc_mfs, bc_wdts, nmfs, bc_igs, bc_mgs, nmgs, bc_conn, bc_s400, bc_x400, nx400 )
     use iso_fortran_env, only: R8 => real64
     use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw, np
-    use MOSE_Lib_Shock_Detector, only: sd_dev, SD_beta   ! one flux per connection face: the owner's sensor (bc_record_apply.inc)
+    use MOSE_Lib_Shock_Detector, only: sd_dev, SD_beta, SD_beta_remote   ! one flux per connection face (bc_record_apply.inc)
     use MOSE_Lib_Limiters,       only: SD_space_order
     use MOSE_Lib_BC,   only: BC_Symmetry_Eul, BC_Symmetry_Visc, BC_Extrapolation, &
                              BC_Inflow_Outflow, BC_Outlet, BC_Inflow_Nozzle, BC_Connection_Eul, &
@@ -1322,7 +1363,7 @@ contains
     use MOSE_Lib_Multirate_Base, only: mr_q
     use iso_fortran_env, only: R8 => real64
     use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw, np
-    use MOSE_Lib_Shock_Detector, only: sd_dev, SD_beta   ! one flux per connection face (bc_record_apply.inc)
+    use MOSE_Lib_Shock_Detector, only: sd_dev, SD_beta, SD_beta_remote   ! one flux per connection face (bc_record_apply.inc)
     use MOSE_Lib_Limiters,       only: SD_space_order
     use MOSE_Lib_BC,   only: BC_Symmetry_Eul, BC_Symmetry_Visc, BC_Extrapolation, &
                              BC_Inflow_Outflow, BC_Outlet, BC_Inflow_Nozzle, BC_Connection_Eul, &
