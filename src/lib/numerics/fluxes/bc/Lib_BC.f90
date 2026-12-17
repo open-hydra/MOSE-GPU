@@ -29,6 +29,10 @@ module MOSE_Lib_BC
   !> seam inviscid, as before 12/11/2026). Mod_BC Setup_BC_Device reads MOSE_SEAM_VISC; 0 exists only for the gate.
   integer, public :: seam_visc_dev = 1
   !$acc declare create(seam_visc_dev)
+  !> The face metric of the viscous fluxes of the records: 0 the cell metrics (diffusive-metric = mean), 2 the face metric
+  !> of the stencil (Lib_Stencil_Metrics, the record slots bc_mfs; Wrap_Setup sets it after Setup_Stencil_Metrics)
+  integer, public :: visc_metric_dev = 0
+  !$acc declare create(visc_metric_dev)
 
 contains
 
@@ -84,7 +88,7 @@ contains
 
 
 
-  subroutine BC_Wall_Heat ( Im, Jm, Km, Fm, Blk, Heat_Flux, Ovar, w_wall )
+  subroutine BC_Wall_Heat ( Im, Jm, Km, Fm, Blk, Heat_Flux, Ovar, w_wall, Mw )
     use MOSE_Mod_Fluid
     use MOSE_Lib_RANS
     use FLINT_Lib_Thermodynamic
@@ -95,6 +99,7 @@ contains
     type(MOSE_block_type), intent(inout) :: Blk
     real(R8), optional, dimension(8), intent(inout) :: Ovar
     real(R8), optional, dimension(3), intent(in) :: w_wall  !> Wall velocity in rotating frame [m/s]
+    real(R8), optional, dimension(3,3), intent(in) :: Mw    !> diffusive-metric = stencil: the metric of the wall face
     ! Local
     integer :: modfm, modfm1, modfm2, modfm3, Dir, Face_i, Face_j, Face_k, Ig, Jg, Kg
     real(R8) :: Normal(3), Area, Dist, M(3,3), Prim(nprim), rho, Rgas, temp, Gradient(nprim,3)
@@ -141,6 +146,9 @@ contains
       Gradient(nt:nprim,Dir) = ( Prim(nt:nprim)/rho - Prim_Wall(nt:nprim)/rho_wall ) * modfm3 
     end if
     
+    ! diffusive-metric = stencil: the gradients with the wall metric (the wall temperature above keeps the cell metric,
+    ! MOSE_open BC_Wall_Heat)
+    if ( present(Mw) ) M = Mw
     Gradient = matmul ( Gradient, M )
 
     ! Stress vector, with the turbulence variables of the wall (MOSE_open 5092eb2: no k)
@@ -176,7 +184,7 @@ contains
   end subroutine BC_Wall_Heat
 
 
-  subroutine BC_Wall_Temperature ( Im, Jm, Km, Fm, Blk, T_wall, Ovar, w_wall )
+  subroutine BC_Wall_Temperature ( Im, Jm, Km, Fm, Blk, T_wall, Ovar, w_wall, Mw, wdT )
     use MOSE_Mod_Fluid
     use MOSE_Lib_RANS
     use FLINT_Lib_Thermodynamic
@@ -187,6 +195,8 @@ contains
     type(MOSE_block_type), intent(inout) :: Blk
     real(R8), optional, dimension(8), intent(out) :: Ovar
     real(R8), optional, dimension(3), intent(in) :: w_wall  !> Wall velocity in rotating frame [m/s]
+    real(R8), optional, dimension(3,3), intent(in) :: Mw    !> diffusive-metric = stencil: the metric of the wall face
+    real(R8), optional, dimension(2), intent(in) :: wdT     !> ... and the wall-temperature differences along the wall
     ! Local
     integer :: modfm, modfm1, modfm2, modfm3, Dir, Face_i, Face_j, Face_k, ig, jg, kg
     real(R8) :: Normal(3), Area, Dist, M(3,3), Prim(nprim), rho, Rgas, T, rho_wall, dl
@@ -224,6 +234,14 @@ contains
       Gradient(nu:nw,Dir) = Prim(nu:nw) * modfm3               ! Standard no-slip (w_wall=0)
     end if
     Gradient(np,Dir) = ( T - T_wall ) * modfm3                  ! Temperature
+    if ( present(Mw) ) then   ! diffusive-metric = stencil (MOSE_open BC_Wall_Temperature): the wall metric, wdT along the wall
+      M = Mw
+      select case (Dir)
+        case (1) ; Gradient(np,2) = wdT(1) ; Gradient(np,3) = wdT(2)
+        case (2) ; Gradient(np,1) = wdT(1) ; Gradient(np,3) = wdT(2)
+        case default ; Gradient(np,1) = wdT(1) ; Gradient(np,2) = wdT(2)
+      end select
+    end if
 
     if (RANS)  then
       dl = blk % yn(im,jm,km)
@@ -884,7 +902,7 @@ contains
   !> Area q_w modfm2 (k grad T . n along the solver normal), and the wall state of MOSE_open Wall_State_Heat, T_wall =
   !> T - dT with dT = -q_w / (2 k M(Dir,:) . n) and rho_wall = p / (R T_wall), in the k-omega wall gradient and flux. With
   !> q_w = 0 (the adiabatic wall) the statements of before, to the bit.
-  subroutine BC_Wall_Heat_dev ( PWARG, r, Mrec, ynrec, n1, n2, n3, Im, Jm, Km, Fm, normal, area, qwall )
+  subroutine BC_Wall_Heat_dev ( PWARG, r, Mrec, ynrec, n1, n2, n3, Im, Jm, Km, Fm, normal, area, qwall, Mwall )
     !$acc routine seq
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, co_k_mi_lam_Wilke_dev
     use MOSE_Mod_Fluid,                only: Stress_Vector_2eq, Stress_Vector_Std
@@ -905,9 +923,10 @@ contains
     real(R8), intent(in)    :: Mrec(3,3)   !< 5r-b: m_f at this record's cell
     real(R8), intent(in)    :: ynrec       !< 5r-b: yn at the same cell
     real(R8), intent(in)    :: qwall       !< the heat flux of the wall 301 [W/m2], positive into the fluid
+    real(R8), intent(in)    :: Mwall(3,3)  !< diffusive-metric = stencil (visc_metric_dev = 2): the metric of the wall face
     ! Local
     integer  :: dir, modfm, modfm2, modfm3, s, ii, kk, rr, Tint(2)
-    real(R8) :: M(3,3), Grad(3,3), G2(3,3), rho, Rgas, mil, kl, T, Tdiff, rho_wall, Twall, dTw
+    real(R8) :: M(3,3), Grad(3,3), G2(3,3), rho, Rgas, mil, kl, T, Tdiff, rho_wall, Twall, dTw, Mg_(3,3)
     real(R8) :: Vel1(3), Stress(3), Prim_b(NPRIM_DEV)
     real(R8) :: rkw_w(2), GradR(2,3), GradR2(2,3), Flux_r(2), dist_w   ! k-omega (SST, Wilcox2006: nRANS=2)
 
@@ -920,6 +939,10 @@ contains
       Prim_b(s) = PCELL(s, Im, Jm, Km)
     end do
     M = Mrec
+    ! the metric of the gradients: the cell metric, with diffusive-metric = stencil that of the wall face (MOSE_open 1.0.0
+    ! BC_Wall_Heat: velocity and turbulence take rec%wM, the wall temperature of Wall_State_Heat the cell metric, M here)
+    Mg_ = Mrec
+    if ( visc_metric_dev == 2 ) Mg_ = Mwall
 
     call co_rotot_Rtot_dev ( Prim_b(1:nsc), rho, Rgas )
     T       = Prim_b(np) / (rho*Rgas)
@@ -937,7 +960,7 @@ contains
     ! G2 = matmul(Grad, M)  ->  G2(ii,kk) = sum_s Grad(ii,s)*M(s,kk)
     do kk = 1, 3
       do ii = 1, 3
-        G2(ii,kk) = Grad(ii,1)*M(1,kk) + Grad(ii,2)*M(2,kk) + Grad(ii,3)*M(3,kk)
+        G2(ii,kk) = Grad(ii,1)*Mg_(1,kk) + Grad(ii,2)*Mg_(2,kk) + Grad(ii,3)*Mg_(3,kk)
       end do
     end do
 
@@ -960,7 +983,7 @@ contains
       GradR(1,1) = 0d0; GradR(1,2) = 0d0; GradR(1,3) = 0d0
       GradR(1,dir) = Prim_b(nt) / rho * modfm3
       do kk = 1, 3
-        GradR2(1,kk) = GradR(1,dir) * M(dir,kk)
+        GradR2(1,kk) = GradR(1,dir) * Mg_(dir,kk)
       end do
       Flux_r(1) = area * mil * ( GradR2(1,1)*normal(1) + GradR2(1,2)*normal(2) + GradR2(1,3)*normal(3) ) / sa_sigma
       WRCELL(nt,Im,Jm,Km) = WRCELL(nt,Im,Jm,Km) - modfm2 * Flux_r(1)
@@ -985,7 +1008,7 @@ contains
           GradR(rr,dir) = (Prim_b(nt-1+rr) - rkw_w(rr)) / rho * modfm3
         end if
         do kk = 1, 3
-          GradR2(rr,kk) = GradR(rr,dir) * M(dir,kk)
+          GradR2(rr,kk) = GradR(rr,dir) * Mg_(dir,kk)
         end do
       end do
       if (eddy_dev == 3) then   ! Wilcox2006 (at k_wall = 0 both models give mu_l grad . n)
@@ -1012,7 +1035,7 @@ contains
   !>     both densities: (Prim_b/rho - rkw_w/rho_wall)*modfm3; flux called with rho_wall.
   !> The matching omega-wall GHOST (with the same rho/rho_wall factor) is set in
   !> Extrapolate_Wall_* (device BC kernels cannot write P/w ghosts).
-  subroutine BC_Wall_Temperature_dev ( PWARG, r, Mrec, ynrec, n1, n2, n3, Im, Jm, Km, Fm, normal, area, BC_Tw )
+  subroutine BC_Wall_Temperature_dev ( PWARG, r, Mrec, ynrec, n1, n2, n3, Im, Jm, Km, Fm, normal, area, BC_Tw, Mwall, wdt )
     !$acc routine seq
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, co_k_mi_lam_Wilke_dev, f_cp_dev
     use MOSE_Mod_Fluid,                only: Stress_Vector_2eq, Stress_Vector_Std
@@ -1032,11 +1055,13 @@ contains
     real(R8), intent(inout) :: r(nprim, 1-gc:n1+gc, 1-gc:n2+gc, 1-gc:n3+gc)
     real(R8), intent(in)    :: Mrec(3,3)   !< 5r-b: m_f at this record's cell
     real(R8), intent(in)    :: ynrec       !< 5r-b: yn at the same cell
+    real(R8), intent(in)    :: Mwall(3,3)  !< diffusive-metric = stencil (visc_metric_dev = 2): the metric of the wall face
+    real(R8), intent(in)    :: wdt(2)      !< ... and the differences of the wall temperature along the wall (tb order)
     ! Local
     integer  :: dir, modfm, modfm2, modfm3, s, ii, kk, rr, Tint(2)
     real(R8) :: M(3,3), Grad(3,3), G2(3,3), rho, Rgas, mil, kl, T, Tdiff
     real(R8) :: Vel1(3), Stress(3), Prim_b(NPRIM_DEV), Prim_w(NPRIM_DEV)
-    real(R8) :: rho_wall, Gnp_dir, Gnp(3), Flux_np
+    real(R8) :: rho_wall, Gnp_dir, Gnp(3), Flux_np, gT_(3)
     real(R8) :: rkw_w(2), GradR(2,3), GradR2(2,3), Flux_r(2), dist_w   ! k-omega (SST, Wilcox2006: nRANS=2)
 
     dir    = (Fm + 1)/2
@@ -1048,6 +1073,7 @@ contains
       Prim_b(s) = PCELL(s, Im, Jm, Km)
     end do
     M = Mrec
+    if ( visc_metric_dev == 2 ) M = Mwall   ! diffusive-metric = stencil: every gradient of the wall with the wall metric
 
     call co_rotot_Rtot_dev ( Prim_b(1:nsc), rho, Rgas )
     T = Prim_b(np) / (rho*Rgas)
@@ -1083,9 +1109,24 @@ contains
     ! Wall-normal temperature gradient row (host Gradient(np,Dir) = (T - T_wall)*modfm3;
     ! tangential columns 0 -> after matmul only the `dir` row of M survives).
     Gnp_dir = (T - BC_Tw) * modfm3
+    if ( visc_metric_dev == 2 ) then
+      ! diffusive-metric = stencil (MOSE_open 1.0.0 BC_Wall_Temperature, d55948c): the wall metric with the differences of
+      ! the wall temperature along the wall in the tangential columns, in the order of the index directions
+      gT_ = 0d0
+      gT_(dir) = Gnp_dir
+      select case (dir)
+        case (1) ; gT_(2) = wdt(1) ; gT_(3) = wdt(2)
+        case (2) ; gT_(1) = wdt(1) ; gT_(3) = wdt(2)
+        case default ; gT_(1) = wdt(1) ; gT_(2) = wdt(2)
+      end select
+      do kk = 1, 3
+        Gnp(kk) = gT_(1)*M(1,kk) + gT_(2)*M(2,kk) + gT_(3)*M(3,kk)
+      end do
+    else
     do kk = 1, 3
       Gnp(kk) = Gnp_dir * M(dir,kk)
     end do
+    end if
     Flux_np = area * kl * ( Gnp(1)*normal(1) + Gnp(2)*normal(2) + Gnp(3)*normal(3) )
 
     ! Residual update (viscous momentum + conductive energy; no viscous-work term:
@@ -2358,7 +2399,8 @@ contains
   !> co_rotot_Rtot_dev are held; per variable the viscous value of the ten cells (Visc_Variables: Y = rho_s / rho, the
   !> velocity, T = p / (rho Rgas), RANS / rho) is formed in place, the three gradient components of each side follow, and
   !> the metric product G.M at once. The same expressions in the same order as BC_Connection_Visc.
-  subroutine BC_Connection_Visc_lean ( PWARG, r, Mrec, Mgho, ynrec, yngho, Pg, n1, n2, n3, Im, Jm, Km, Fm, Normal, Area )
+  subroutine BC_Connection_Visc_lean ( PWARG, r, Mrec, Mgho, ynrec, yngho, Pg, n1, n2, n3, Im, Jm, Km, Fm, Normal, Area, &
+                                      Mgrp, igr )
     !$acc routine seq
     use MOSE_Mod_Diffusive, only: Diffusive_Face_State, Compute_Diffusive_Flux_St
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev
@@ -2375,7 +2417,9 @@ contains
     real(R8), intent(in)    :: Mrec(3,3), Mgho(3,3)
     real(R8), intent(in)    :: ynrec, yngho
     real(R8), intent(in)    :: Pg(nprim, 6)
-    integer  :: dir, modfm2, s, kk, ia, ib, ic, Tint(2)
+    real(R8), intent(in)    :: Mgrp(3, 3, 4, *)   !< diffusive-metric = stencil: the group metrics of the mixed faces
+    integer,  intent(in)    :: igr                !< ... the column of this face (0 = not mixed; -1 = 666, two gradients)
+    integer  :: dir, modfm2, s, kk, ia, ib, ic, Tint(2), gq_
     integer  :: ibm, jbm, kbm, ibp, jbp, kbp, icm, jcm, kcm, icp, jcp, kcp
     real(R8) :: M(3,3), Waldis, rho_f, Tdiff_f, cp_f, mil_f, kl_f
     real(R8) :: Prim_avg(NPRIM_DEV), Dml(NPRIM_DEV), y(NPRIM_DEV)
@@ -2425,6 +2469,37 @@ contains
       else
         do kk = 1, 10; vv(kk) = pv(kk) / rh(kk); end do
       end if
+      if ( visc_metric_dev == 2 .and. igr >= 0 ) then   ! (igr = -1: a 666 record, two gradients as below)
+        ! diffusive-metric = stencil (MOSE_open 1.0.0 BC_Connection_Visc_Stencil): ONE face gradient, as on an interior face
+        ! (Lib_Diffusive Diffusive_Flux), the cells in the order of growing index of this block: across cell 2 - cell 1,
+        ! along (V2 - V1 + V4 - V3)/4 with the neighbours of cell 1 first (Tangential_Gradient); M is the face metric
+        ! (the record body hands it as Mrec = Mgho, so M = Mf exactly). Both flux calls below take the same gradient, and
+        ! 0.5 (F + F) = F exactly
+        if ( mod(Fm,2) == 0 ) then   ! cell 1 = the cell, cell 2 = its ghost
+          gl(ia) = vv(2) - vv(1)
+          gl(ib) = ( vv(3) - vv(4) + vv(8) - vv(7) ) * 0.25d0
+          gl(ic) = ( vv(5) - vv(6) + vv(10) - vv(9) ) * 0.25d0
+        else                         ! cell 1 = the ghost, cell 2 = the cell
+          gl(ia) = vv(1) - vv(2)
+          gl(ib) = ( vv(8) - vv(7) + vv(3) - vv(4) ) * 0.25d0
+          gl(ic) = ( vv(10) - vv(9) + vv(5) - vv(6) ) * 0.25d0
+        end if
+        if ( igr > 0 ) then   ! a wall ghost cell in the stencil: the metric of the group of variable s (Diffusive_Flux, Mg)
+          gq_ = 1
+          if ( s == np ) gq_ = 2
+          if ( s >= nu .and. s <= nw ) gq_ = 3
+          if ( nrans > 0 .and. s >= nt ) gq_ = 4
+          do kk = 1, 3
+            G2loc(s,kk)   = gl(1)*Mgrp(1,kk,gq_,igr) + gl(2)*Mgrp(2,kk,gq_,igr) + gl(3)*Mgrp(3,kk,gq_,igr)
+            G2ghost(s,kk) = G2loc(s,kk)
+          end do
+        else
+        do kk = 1, 3
+          G2loc(s,kk)   = gl(1)*M(1,kk) + gl(2)*M(2,kk) + gl(3)*M(3,kk)
+          G2ghost(s,kk) = G2loc(s,kk)
+        end do
+        end if
+      else
       gl(ia) = ( vv(2) - vv(1) ) * modfm2
       gl(ib) = ( vv(3) - vv(4) ) * 0.5d0
       gl(ic) = ( vv(5) - vv(6) ) * 0.5d0
@@ -2435,6 +2510,7 @@ contains
         G2loc(s,kk)   = gl(1)*M(1,kk) + gl(2)*M(2,kk) + gl(3)*M(3,kk)
         G2ghost(s,kk) = gg(1)*M(1,kk) + gg(2)*M(2,kk) + gg(3)*M(3,kk)
       end do
+      end if
       Prim_avg(s) = 0.5d0*( pv(1) + pv(2) )
     end do
 
@@ -2591,7 +2667,7 @@ contains
   !> nk = 1 (2-D axisymmetric wedge): both faces 5 and 6, the face between the cell and its k ghost, momentum only (the
   !> -tau_thetatheta/r term), as MOSE_open 5d40c95 with diffusive-metric = mean (see the branch below).
   subroutine BC_Rotational_Periodic_Visc ( PWARG, r, Mrec, Msrc, ynrec, ynsrc, n1, n2, n3, Im, Jm, Km, Fm, &
-                                           Normal, Area, delthe )
+                                           Normal, Area, delthe, Mgrp, igr )
     !$acc routine seq
     use MOSE_Mod_Diffusive, only: Compute_Diffusive_Flux
 
@@ -2606,7 +2682,9 @@ contains
     real(R8), intent(inout) :: r(nprim, 1-gc:n1+gc, 1-gc:n2+gc, 1-gc:n3+gc)
     real(R8), intent(in)    :: Mrec(3,3), Msrc(3,3)   !< m_f of the cell and of the source of its image (not turned)
     real(R8), intent(in)    :: ynrec, ynsrc
-    integer  :: Ks, s, d, kk, gk, Kg
+    real(R8), intent(in)    :: Mgrp(3, 3, 4, *)   !< diffusive-metric = stencil: the group metrics of the mixed faces
+    integer,  intent(in)    :: igr                !< ... the column of this face (0 = not mixed)
+    integer  :: Ks, s, d, kk, gk, Kg, gq_
     real(R8) :: cd, sd, a2, a3, Waldis, sgn, Ainv(3,3), Binv(3,3), Cm(3,3)
     real(R8) :: M(3,3), tmp(NPRIM_DEV)
     real(R8) :: Prim_loc(NPRIM_DEV), Prim_img(NPRIM_DEV), Prim_avg(NPRIM_DEV)
@@ -2649,6 +2727,18 @@ contains
         G(s,1) = ( Visc_ip(s) - Visc_im(s) + Rot_ip(s) - Rot_im(s) ) * 0.25d0
         G(s,2) = ( Visc_jp(s) - Visc_jm(s) + Rot_jp(s) - Rot_jm(s) ) * 0.25d0
       end do
+      if ( visc_metric_dev == 2 ) then
+        ! diffusive-metric = stencil (MOSE_open 1.0.0, Rotational_Face_Metric): the face metric of the stencil, handed as
+        ! Mrec by the record body; on face 5 the cells in the order of growing k are the image and the cell, so the rows
+        ! along the face are summed image first (Diffusive_Flux, Tangential_Gradient)
+        M = Mrec
+        if ( Fm == 5 ) then
+          do s = 1, nprim
+            G(s,1) = ( Rot_ip(s) - Rot_im(s) + Visc_ip(s) - Visc_im(s) ) * 0.25d0
+            G(s,2) = ( Rot_jp(s) - Rot_jm(s) + Visc_jp(s) - Visc_jm(s) ) * 0.25d0
+          end do
+        end if
+      else
       ! Face_Metric: Inverse3 ( 0.5 ( Inverse3(Mrec) + Inverse3(Mgho) ) )
       call Inverse3_seq ( Mrec, Ainv )
       call Inverse3_seq ( Msrc, Binv )
@@ -2658,11 +2748,24 @@ contains
         end do
       end do
       call Inverse3_seq ( Cm, M )
+      end if
+      if ( visc_metric_dev == 2 .and. igr > 0 ) then   ! stencil, a mixed face: the metric of the group of variable s
+        do s = 1, nprim
+          gq_ = 1
+          if ( s == np ) gq_ = 2
+          if ( s >= nu .and. s <= nw ) gq_ = 3
+          if ( nrans > 0 .and. s >= nt ) gq_ = 4
+          do kk = 1, 3
+            G2(s,kk) = G(s,1)*Mgrp(1,kk,gq_,igr) + G(s,2)*Mgrp(2,kk,gq_,igr) + G(s,3)*Mgrp(3,kk,gq_,igr)
+          end do
+        end do
+      else
       do kk = 1, 3
         do s = 1, nprim
           G2(s,kk) = G(s,1)*M(1,kk) + G(s,2)*M(2,kk) + G(s,3)*M(3,kk)
         end do
       end do
+      end if
       do s = 1, nprim
         Prim_avg(s) = 0.5d0*( Prim_loc(s) + Prim_img(s) )
       end do
@@ -2707,20 +2810,38 @@ contains
       G(s,2) = ( Visc_jp(s) - Visc_jm(s) + Rot_jp(s) - Rot_jm(s) ) * 0.25d0
     end do
 
-    ! Face metric: the mean of the cell metric and the image metric (the source metric with its rows turned)
+    ! Face metric: the mean of the cell metric and the image metric (the source metric with its rows turned); with
+    ! diffusive-metric = stencil the face metric of the stencil, with connection-metric = inverse-mean the inverse-mean
+    ! metric of MOSE_open (rM), handed as Mrec by the record body
+    if ( visc_metric_dev >= 1 ) then
+      M = Mrec
+    else
     do d = 1, 3
       a2 = Msrc(d,2); a3 = Msrc(d,3)
       M(d,1) = 0.5d0*( Mrec(d,1) + Msrc(d,1) )
       M(d,2) = 0.5d0*( Mrec(d,2) + a2*cd - a3*sd )
       M(d,3) = 0.5d0*( Mrec(d,3) + a2*sd + a3*cd )
     end do
+    end if
 
     ! ... and in physical space: G2(s,kk) = sum_d G(s,d) M(d,kk)
+    if ( visc_metric_dev == 2 .and. igr > 0 ) then   ! stencil, a mixed face: the metric of the group of variable s
+      do s = 1, nprim
+        gq_ = 1
+        if ( s == np ) gq_ = 2
+        if ( s >= nu .and. s <= nw ) gq_ = 3
+        if ( nrans > 0 .and. s >= nt ) gq_ = 4
+        do kk = 1, 3
+          G2(s,kk) = G(s,1)*Mgrp(1,kk,gq_,igr) + G(s,2)*Mgrp(2,kk,gq_,igr) + G(s,3)*Mgrp(3,kk,gq_,igr)
+        end do
+      end do
+    else
     do kk = 1, 3
       do s = 1, nprim
         G2(s,kk) = G(s,1)*M(1,kk) + G(s,2)*M(2,kk) + G(s,3)*M(3,kk)
       end do
     end do
+    end if
 
     do s = 1, nprim
       Prim_avg(s) = 0.5d0*( Prim_loc(s) + Prim_img(s) )

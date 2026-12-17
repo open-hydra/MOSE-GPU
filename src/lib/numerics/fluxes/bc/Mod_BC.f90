@@ -102,6 +102,7 @@ contains
     use MOSE_Mod_MPI, only: is_local_block, mpi_size_, mpi_is_root
     use MOSE_Mod_GhostExchange, only: finalize_pg_tables
     use MOSE_Lib_BC, only: conn_fast_dev, seam_visc_dev, Face_Index
+    use MOSE_Lib_Stencil_Metrics, only: Extrapolation_Ratio, stencil_on   ! the ghost ratio s of walls and 400 faces; the metric key
     use MOSE_Parameters_m, only: DIR_NORMAL
     use MOSE_Global_m, only: VISC, ndir
     use MOSE_Lib_Metrics, only: delthe
@@ -110,6 +111,7 @@ contains
     type(MOSE_domain_type), intent(inout) :: domain
     integer  :: b, f, i, js, upper, nb, nbnd, Bm, Im, Jm, Km, Fm, Fi, Fj, Fk, wdir
     real(R8) :: tv(3), tmod
+    logical  :: polar_   ! the polar-line stop of the MOSE_open dialect (Check_Wedge_Axis)
 
     nb   = domain % nb
     nbnd = domain % nbound
@@ -233,25 +235,58 @@ contains
       end select
     end do
 
-    ! MOSE_open Check_Wedge_Axis (1aae4f3), the 2-D axisymmetric wedge: a viscous run stops when a boundary face of the
-    ! wedge has zero area, the axis exactly at r = 0 (behind such a face the ghost cell copies the cell, and the hoop stress
-    ! of the first row is wrong, by 1/6 of it in a Homann flow, with the metric of mean). The meshes of MOSE put the axis
-    ! nodes at a small radius. The 3-D sector and polar-line parts of that check are not ported.
-    if ( VISC .and. ndir == 2 .and. .not. ( delthe >= 0d0 .and. delthe <= 0d0 ) ) then
-      do i = 1, domain % nbound
-        Bm = domain % bc(i) % b
-        if (.not. is_local_block(Bm)) cycle
-        call Face_Index ( domain % bc(i) % f, wdir, domain % bc(i) % i, domain % bc(i) % j, domain % bc(i) % k, Fi, Fj, Fk )
-        if ( domain % blk(Bm) % dir(wdir) % f(Fi,Fj,Fk) % a > 0d0 ) cycle
-        write(*,'(A,I0,A,3(1X,I0),A,I0,A)') ' [ERROR] block ', Bm, ', cell', domain % bc(i) % i, domain % bc(i) % j, &
-                                              domain % bc(i) % k, ', face ', domain % bc(i) % f, &
-                                              ': a face of zero area on the 2-D axisymmetric wedge (type 200):'
-        write(*,'(A)') ' [ERROR]   the axis is exactly at r = 0, where the ghost cells behind the faces of zero area copy the'
-        write(*,'(A)') ' [ERROR]   cells: an axis not treated completely (the hoop stress of the first row of cells would be'
-        write(*,'(A)') ' [ERROR]   wrong, by 1/6 of it in a Homann flow). Put the axis nodes at a small radius, 1e-6 of the'
-        write(*,'(A)') ' [ERROR]   radial size of the first cell, as the meshes of MOSE do.'
-        error stop 'axis of the 2-D axisymmetric wedge at r = 0 (see above)'
-      end do
+    ! MOSE_open Check_Wedge_Axis (1aae4f3, 1.0.0), every metric: a viscous run stops when a boundary face of a block closed
+    ! by type 200 has zero area, the axis exactly at r = 0 (behind such a face the ghost cell copies the cell, and with
+    ! mean the hoop stress of the first row is wrong, by 1/6 of it in a Homann flow). Closed: every block of the 2-D wedge;
+    ! on a 3-D sector turned about x (delthe /= 0) the blocks with a 200 record on faces 5 and 6. The meshes of MOSE put the
+    ! axis nodes at a small radius. The polar line (a 3-D block around the axis, not closed by 200, faces of zero area on
+    ! it) with diffusive-metric = mean: in the MOSE_open dialect only (a bc file with MOSE_open ids), as
+    ! MOSE_open, since with mean the viscous force of the first row of cells grows as the mesh is refined.
+    polar_ = VISC .and. ndir == 3 .and. .not. stencil_on .and. any ( domain % bc(:) % open_type /= 0 )
+    if ( VISC .and. ( polar_ .or. .not. ( delthe >= 0d0 .and. delthe <= 0d0 ) ) ) then
+      block
+        logical, allocatable :: closed_(:)
+        allocate ( closed_(domain % nb) )
+        closed_ = .false.
+        if ( .not. ( delthe >= 0d0 .and. delthe <= 0d0 ) ) then
+          closed_ = ( ndir < 3 )
+          if ( ndir == 3 ) then
+            do i = 1, domain % nbound
+              if ( domain % bc(i) % type == 2 .and. domain % bc(i) % f >= 5 ) closed_(domain % bc(i) % b) = .true.
+            end do
+          end if
+        end if
+        do i = 1, domain % nbound
+          Bm = domain % bc(i) % b
+          if (.not. is_local_block(Bm)) cycle
+          if (.not. ( closed_(Bm) .or. polar_ )) cycle
+          call Face_Index ( domain % bc(i) % f, wdir, domain % bc(i) % i, domain % bc(i) % j, domain % bc(i) % k, Fi, Fj, Fk )
+          if ( domain % blk(Bm) % dir(wdir) % f(Fi,Fj,Fk) % a > 0d0 ) cycle
+          if ( .not. closed_(Bm) ) then
+            write(*,'(A,I0,A,3(1X,I0),A,I0,A)') ' [ERROR] block ', Bm, ', cell', domain % bc(i) % i, domain % bc(i) % j, &
+                                                  domain % bc(i) % k, ', face ', domain % bc(i) % f, &
+                                                  ': a face of zero area (as on the axis of a 3-D mesh), with diffusive-metric = mean:'
+            write(*,'(A)') ' [ERROR]   with this metric the viscous force of the first row of cells next to such a face grows as the'
+            write(*,'(A)') ' [ERROR]   mesh is refined. Use diffusive-metric = stencil, exact there, with symmetry (300) on the axis.'
+            error stop 'polar line of a 3-D mesh with diffusive-metric = mean (see above)'
+          end if
+          if ( ndir == 3 ) then
+            write(*,'(A,I0,A,3(1X,I0),A,I0,A)') ' [ERROR] block ', Bm, ', cell', domain % bc(i) % i, domain % bc(i) % j, &
+                                                  domain % bc(i) % k, ', face ', domain % bc(i) % f, &
+                                                  ': a face of zero area on the 3-D sector (type 200 on the k faces):'
+          else
+            write(*,'(A,I0,A,3(1X,I0),A,I0,A)') ' [ERROR] block ', Bm, ', cell', domain % bc(i) % i, domain % bc(i) % j, &
+                                                  domain % bc(i) % k, ', face ', domain % bc(i) % f, &
+                                                  ': a face of zero area on the 2-D axisymmetric wedge (type 200):'
+          end if
+          write(*,'(A)') ' [ERROR]   the axis is exactly at r = 0, where the ghost cells behind the faces of zero area copy the'
+          write(*,'(A)') ' [ERROR]   cells: an axis not treated completely (with mean the hoop stress of the first row of cells'
+          write(*,'(A)') ' [ERROR]   would be wrong, by 1/6 of it in a Homann flow). Put the axis nodes at a small radius, 1e-6'
+          write(*,'(A)') ' [ERROR]   of the radial size of the first cell, as the meshes of MOSE do.'
+          if ( ndir == 3 ) error stop 'axis of the 3-D sector at r = 0 (see above)'
+          error stop 'axis of the 2-D axisymmetric wedge at r = 0 (see above)'
+        end do
+      end block
     end if
 
     do i = 1, nbnd
@@ -406,51 +441,6 @@ contains
   end subroutine Setup_BC_Device
 
 
-  !> Ratio s = l0/l1 of the distances of the MUSCL reconstruction at the first interior face behind boundary face Fm of
-  !> cell (Im,Jm,Km): l0 = (dl_g + dl_1)/2, l1 = (dl_1 + dl_2)/2 along the direction of the face, the cell lengths the
-  !> norm of the mean edge; the ghost cell of BC_Extrapolate_Metrics (linear ghost nodes) has the edge of the first cell,
-  !> so dl_g = dl_1 and s = 2 dl_1/(dl_1 + dl_2); 0 with one cell along that direction. From the nodes. MOSE_open 1.0.0
-  !> Lib_Metrics Extrapolation_Ratio (601cef9, with cc4caf1), line by line.
-  function Extrapolation_Ratio ( node, Im, Jm, Km, Fm, n ) result ( s )
-    use iso_fortran_env, only: R8 => real64
-    use MOSE_Types_m, only: MOSE_vector_3D_type
-    implicit none
-    type(MOSE_vector_3D_type), intent(in) :: node(0:,0:,0:)
-    integer, intent(in) :: Im, Jm, Km, Fm, n(3)
-    real(R8) :: s
-    integer  :: d, a(0:2), t1, t2, p, q, x(3)
-    real(R8) :: e1(3), e2(3), n0(3), n1(3), n2(3)
-
-    s = 0d0
-    d = (Fm + 1) / 2
-    if ( n(d) < 2 ) return
-    x = [Im, Jm, Km]
-    if ( mod(Fm,2) == 1 ) then
-      a = [x(d) - 1, x(d), x(d) + 1]
-    else
-      a = [x(d), x(d) - 1, x(d) - 2]
-    end if
-    e1 = 0d0 ; e2 = 0d0
-    select case (d)
-      case (1) ; t1 = 2 ; t2 = 3
-      case (2) ; t1 = 1 ; t2 = 3
-      case default ; t1 = 1 ; t2 = 2
-    end select
-    do q = 0, 1
-      do p = 0, 1
-        x = [Im, Jm, Km]
-        x(t1) = x(t1) - 1 + p
-        x(t2) = x(t2) - 1 + q
-        x(d) = a(0) ; n0 = node(x(1),x(2),x(3)) % c
-        x(d) = a(1) ; n1 = node(x(1),x(2),x(3)) % c
-        x(d) = a(2) ; n2 = node(x(1),x(2),x(3)) % c
-        e1 = e1 + ( n1 - n0 )
-        e2 = e2 + ( n2 - n1 )
-      enddo
-    enddo
-    s = 2d0 * norm2(0.25d0*e1) / ( norm2(0.25d0*e1) + norm2(0.25d0*e2) )
-
-  end function Extrapolation_Ratio
 
 
   !----------------------------------------------------------------------------
@@ -779,6 +769,7 @@ contains
     use MOSE_Global_m, only: gc, nprim
     use MOSE_Mod_BC_Q2D, only: q2d_time, q2d_time_set
 
+    use MOSE_Lib_Stencil_Metrics, only: bc_mfs, bc_wdts, bc_igs, bc_mgs   ! diffusive-metric = stencil: the record metrics
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     integer  :: b, i, js, qarg, nur
@@ -900,7 +891,7 @@ contains
                                domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
                                domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
                                domain % bc_tw, domain % bc_pg, delthe_l, qarg, &
-                               mrb(b)%bcl, size(mrb(b)%bcl), mrb(b)%bcn(:,obj_mr%lcur), mrb(b)%bco(:,obj_mr%lcur), .true. )
+                               mrb(b)%bcl, size(mrb(b)%bcl), mrb(b)%bcn(:,obj_mr%lcur), mrb(b)%bco(:,obj_mr%lcur), .true., bc_mfs, bc_wdts, size(bc_mfs,3), bc_igs, bc_mgs, size(bc_mgs,4) )
       else
       call BC_Fluxes_blk ( PWPASS,   domain % blk(b) % r,   &
                                domain % blk(b) % fm1, domain % blk(b) % fm2, &
@@ -914,7 +905,7 @@ contains
                                domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
                                domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
                                domain % bc_tw, domain % bc_pg, delthe_l, qarg, &
-                               lst0, 1, nz6, nz6, .false. )
+                               lst0, 1, nz6, nz6, .false., bc_mfs, bc_wdts, size(bc_mfs,3), bc_igs, bc_mgs, size(bc_mgs,4) )
       end if
     end do
     ! Drain every per-block BC queue before downstream stages (Newstate/chemistry) read r/R_flat.
@@ -942,7 +933,7 @@ contains
                               domain % nbound, domain % bc_mach, domain % bc_t0, domain % bc_p0, &
                               domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
                               domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
-                              domain % bc_tw, domain % bc_pg, delthe_l )
+                              domain % bc_tw, domain % bc_pg, delthe_l, bc_mgs, size(bc_mgs,4) )
       end do
       if ( .not. mr_q_async() ) then   ! mr-async: the downstream kernels follow on the same queue
         !$acc wait
@@ -1013,7 +1004,8 @@ contains
   subroutine BC_Fluxes_blk ( PWARG, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, n, &
                                  bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, nbf6, off, &
                                  bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, &
-                                 bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, qb, lst, nlst, lcnt, loff, uselist )
+                                 bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, qb, lst, nlst, lcnt, loff, uselist, &
+                                 bc_mfs, bc_wdts, nmfs, bc_igs, bc_mgs, nmgs )
     use iso_fortran_env, only: R8 => real64
     use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw
     use MOSE_Lib_BC,   only: BC_Symmetry_Eul, BC_Symmetry_Visc, BC_Extrapolation, &
@@ -1021,7 +1013,7 @@ contains
                              BC_Connection_Visc, BC_Connection_Visc_fast, BC_Connection_Eul_lean, BC_Connection_Visc_lean, &
                              conn_fast_dev, BC_Rotational_Periodic_Eul, BC_Wall_Heat_dev, &
                              seam_visc_dev, BC_Rotational_Periodic_Visc, BC_Open_Turbulent_Stress, &
-                             BC_Wall_Temperature_dev
+                             BC_Wall_Temperature_dev, visc_metric_dev
     use MOSE_Lib_RANS, only: stress_dev   ! k-energy-coupling: the open-face stress (bc_record_apply.inc)
 
     implicit none
@@ -1046,6 +1038,12 @@ contains
     real(R8), intent(in)    :: bc_ci(nsc,nbnd), bc_rans(max(nrans,1),nbnd), bc_tvec(3,nbnd)
     real(R8), intent(in)    :: bc_tw(nbnd)
     real(R8), intent(in)    :: bc_pg(nprim, 6, nbnd)
+    integer,  intent(in)    :: nmfs
+    real(R8), intent(in)    :: bc_mfs(3, 3, nmfs)   ! diffusive-metric = stencil: the face metric of the records (visc_metric_dev = 2)
+    real(R8), intent(in)    :: bc_wdts(2, nmfs)     ! ... and the differences of the 302 wall temperature along the wall
+    integer,  intent(in)    :: nmgs
+    integer,  intent(in)    :: bc_igs(nmfs)          ! ... the column of the group metrics of a mixed record face (0 none)
+    real(R8), intent(in)    :: bc_mgs(3, 3, 4, nmgs) ! ... and the group metrics
     real(R8), intent(in)    :: delthe   ! wedge angle (firstprivate scalar, type-2)
     integer,  intent(in)    :: nlst, lst(nlst)        ! multirate stage: the records of the stage's level (Lib_Multirate_Base bcl)
     integer,  intent(in)    :: lcnt(6), loff(6)       ! ... per launch g: lst(loff(g)+1 : loff(g)+lcnt(g))
@@ -1056,6 +1054,8 @@ contains
     integer  :: Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_     ! 5r-b: derived here, not inside the routines
     real(R8) :: normal(3), area, Bound_Dl, Int_Dl, dlc4_(4)
     real(R8) :: Mrec_(3,3), Mgho_(3,3), ynrec_, yngho_, beta_   ! 5r-c: handed to the shared apply
+    real(R8) :: wdt_(2)   ! diffusive-metric = stencil: the 302 wall-temperature differences along the wall (0 otherwise)
+    integer  :: igr_      ! ... the column of the group metrics of a mixed record face (0 otherwise)
     ! Dims as scalars -- a dummy array referenced inside the acc region
     ! is implicitly copy()d per launch (upload+download+sync); scalars ride the
     ! launch parameters for free.
@@ -1078,10 +1078,10 @@ contains
       if ( nl_ == 0 ) cycle
       !$acc parallel loop gang vector BCASYNC present(w, wr, ur, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, lst, &
       !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
-      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg) &
+      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, bc_mfs, bc_wdts, bc_igs, bc_mgs) &
       !$acc&   private(idx, Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik, ierr, &
       !$acc&           normal, area, Bound_Dl, Int_Dl, Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_, dlc4_, &
-      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_)
+      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_, wdt_, igr_)
       do e = 1, nl_
         idx = lst(ol_ + e)
 #include "bc_record_body.inc"
@@ -1089,10 +1089,10 @@ contains
       else
       !$acc parallel loop gang vector BCASYNC present(w, wr, ur, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, &
       !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
-      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg) &
+      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, bc_mfs, bc_wdts, bc_igs, bc_mgs) &
       !$acc&   private(Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik, ierr, &
       !$acc&           normal, area, Bound_Dl, Int_Dl, Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_, dlc4_, &
-      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_)
+      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_, wdt_, igr_)
       do idx = lo, hi
 #include "bc_record_body.inc"
       end do
@@ -1109,7 +1109,7 @@ contains
   subroutine BC_Fluxes_list ( w, wr, ncw, nrw, ur, nur, r, nr, rec, rb, gn, gdl, gm, gy, ne, &
                               bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, &
                               bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, &
-                              bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe )
+                              bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, bc_mgs, nmgs )
     use MOSE_Lib_Multirate_Base, only: mr_q
     use iso_fortran_env, only: R8 => real64
     use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw
@@ -1129,7 +1129,7 @@ contains
     real(R8), intent(in)    :: ur(nur)
     real(R8), intent(inout) :: r(nprim, nr)
     integer,  intent(in)    :: rec(ne), rb(ne)
-    real(R8), intent(in)    :: gn(4,ne), gdl(6,ne), gm(3,3,2,ne), gy(3,ne)
+    real(R8), intent(in)    :: gn(4,ne), gdl(6,ne), gm(3,3,2,ne), gy(6,ne)
     integer,  intent(in)    :: bc_bi(nbnd), bc_bj(nbnd), bc_bk(nbnd), bc_bf(nbnd), bc_typ(nbnd)
     real(R8), intent(in)    :: bc_mach(nbnd), bc_t0(nbnd), bc_p0(nbnd), bc_relfac(nbnd)
     real(R8), intent(in)    :: bc_alpha(nbnd), bc_beta(nbnd), bc_pamb(nbnd)
@@ -1137,14 +1137,16 @@ contains
     real(R8), intent(in)    :: bc_tw(nbnd)
     real(R8), intent(in)    :: bc_pg(nprim, 6, nbnd)
     real(R8), intent(in)    :: delthe
-    integer  :: e, idx, b, boff, pi, pj, wroff, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, ierr
+    integer,  intent(in)    :: nmgs
+    real(R8), intent(in)    :: bc_mgs(3, 3, 4, nmgs)   ! the group metrics of the stencil (mixed record faces, igr_ > 0)
+    integer  :: e, idx, b, boff, pi, pj, wroff, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, ierr, igr_
     real(R8) :: normal(3), area, Bound_Dl, Int_Dl, dlc4_(4)
-    real(R8) :: Mrec_(3,3), Mgho_(3,3), ynrec_, yngho_, beta_
+    real(R8) :: Mrec_(3,3), Mgho_(3,3), ynrec_, yngho_, beta_, wdt_(2)
     !$acc parallel loop gang vector async(mr_q) present(w, wr, ur, r, rec, rb, gn, gdl, gm, gy, dboff, dpi, dpj, mr_dn, &
     !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
-    !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg) &
-    !$acc&   private(idx, b, boff, pi, pj, wroff, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, ierr, &
-    !$acc&           normal, area, Bound_Dl, Int_Dl, dlc4_, Mrec_, Mgho_, ynrec_, yngho_, beta_)
+    !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, bc_mgs) &
+    !$acc&   private(idx, b, boff, pi, pj, wroff, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, ierr, igr_, &
+    !$acc&           normal, area, Bound_Dl, Int_Dl, dlc4_, Mrec_, Mgho_, ynrec_, yngho_, beta_, wdt_)
     do e = 1, ne
       idx = rec(e); b = rb(e)
       boff = dboff(b); pi = dpi(b); pj = dpj(b); wroff = boff
@@ -1155,6 +1157,7 @@ contains
       dlc4_(1) = gdl(3,e); dlc4_(2) = gdl(4,e); dlc4_(3) = gdl(5,e); dlc4_(4) = gdl(6,e)
       Mrec_ = gm(:,:,1,e); Mgho_ = gm(:,:,2,e)
       ynrec_ = gy(1,e); yngho_ = gy(2,e); beta_ = gy(3,e)
+      wdt_(1) = gy(4,e); wdt_(2) = gy(5,e); igr_ = nint(gy(6,e))   ! stencil: the 302 wdT and the group column
 #define dl_f r
 #include "bc_record_apply.inc"
 #undef dl_f

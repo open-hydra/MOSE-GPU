@@ -28,6 +28,7 @@ contains
     use MOSE_Lib_Soot
     use MOSE_Lib_RotatingFrame, only: obj_rot
     use MOSE_Lib_Multirate_Base, only: obj_mr
+    use MOSE_Lib_Stencil_Metrics, only: Assign_Diffusive_Metric, Assign_Connection_Metric
 
     implicit none
     type(config_type), intent(inout) :: config
@@ -52,6 +53,16 @@ contains
     call obj_prec%ini_setup(fini=fini)   ! before Assign_RS: HLLC-PC needs prec
     call obj_omega_relax%ini_setup(fini=fini)
     call obj_mr%ini_setup(fini=fini)   ! multirate: read at start-up only (not at the runtime re-reads)
+    ! [MOSE-scheme] diffusive-metric = mean (default) | stencil (MOSE_open 1.0.0 427c44b): at start-up only, the metrics
+    ! of the setup depend on it
+    egk = 'mean'
+    call fini%get(section_name=trim(codename)//'-scheme', option_name='diffusive-metric', val=egk, error=error)
+    if (error/=0) egk = 'mean'
+    call Assign_Diffusive_Metric ( egk )
+    egk = 'cell-mean'   ! [MOSE-scheme] connection-metric (the MOSE_open dialect puts inverse-mean)
+    call fini%get(section_name=trim(codename)//'-scheme', option_name='connection-metric', val=egk, error=error)
+    if (error/=0) egk = 'cell-mean'
+    call Assign_Connection_Metric ( egk )
     call Stop_On_Removed_Keys ( fini )
     ! The four defaults are MOSE_open's (Lib_Ghost, Ghost_Wall_Extrapolation, Check_And_Fix_State), whatever the dialect
     call fini%get(section_name=trim(codename)//'-scheme', option_name='wall-ghost', val=wall_ghost_key, error=error)

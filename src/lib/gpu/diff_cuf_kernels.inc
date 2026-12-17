@@ -13,8 +13,10 @@
        tface, &
        ncell, nfacemax, &
        boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3, &
-       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf, ofm, vmet)
     integer, value :: ncell, nfacemax, boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3
+    integer, value :: ofm, vmet   ! diffusive-metric = stencil (vmet = 2): the face metric of the pool smf at chunk offset ofm
+    real(R8) :: smf(3, 3, *)
     integer, value :: stress_dev, eddy_dev
     logical, value :: RANS
     real(R8), value :: sc_dev, sct_dev, prt_dev
@@ -70,7 +72,11 @@
     T_n10(5)=T_c(c5); T_n10(6)=T_c(c6)
     T_n10(7)=T_c(c7); T_n10(8)=T_c(c8)
     T_n10(9)=T_c(c9); T_n10(10)=T_c(c10)
-    M1l = M(:,:,i,j,k); M2l = M(:,:,i+1,j,k)
+    if ( vmet == 2 ) then   ! stencil (Lib_Stencil_Metrics): Mav = (Mf + Mf)/2 = Mf exactly in diff_physics.inc
+      M1l = smf(:,:,ofm + i + (n1+1)*((j-1) + n2*(k-1)) + 1); M2l = M1l
+    else
+      M1l = M(:,:,i,j,k); M2l = M(:,:,i+1,j,k)
+    end if
     nrm(1)=fm1(1,i,j,k); nrm(2)=fm1(2,i,j,k); nrm(3)=fm1(3,i,j,k)
     area = fm1(4,i,j,k); wd1 = yn(i,j,k); wd2 = yn(i+1,j,k)
     f = (i-1) + (j-1)*(n1-1) + (k-1)*(n1-1)*n2 + 1
@@ -91,8 +97,10 @@
        tface, &
        ncell, nfacemax, &
        boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3, &
-       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf, ofm, vmet)
     integer, value :: ncell, nfacemax, boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3
+    integer, value :: ofm, vmet   ! diffusive-metric = stencil (vmet = 2): the face metric of the pool smf at chunk offset ofm
+    real(R8) :: smf(3, 3, *)
     integer, value :: stress_dev, eddy_dev
     logical, value :: RANS
     real(R8), value :: sc_dev, sct_dev, prt_dev
@@ -148,7 +156,11 @@
     T_n10(5)=T_c(c5); T_n10(6)=T_c(c6)
     T_n10(7)=T_c(c7); T_n10(8)=T_c(c8)
     T_n10(9)=T_c(c9); T_n10(10)=T_c(c10)
-    M1l = M(:,:,i,j,k); M2l = M(:,:,i,j+1,k)
+    if ( vmet == 2 ) then   ! stencil (Lib_Stencil_Metrics): Mav = (Mf + Mf)/2 = Mf exactly in diff_physics.inc
+      M1l = smf(:,:,ofm + (i-1) + n1*(j + (n2+1)*(k-1)) + 1); M2l = M1l
+    else
+      M1l = M(:,:,i,j,k); M2l = M(:,:,i,j+1,k)
+    end if
     nrm(1)=fm2(1,i,j,k); nrm(2)=fm2(2,i,j,k); nrm(3)=fm2(3,i,j,k)
     area = fm2(4,i,j,k); wd1 = yn(i,j,k); wd2 = yn(i,j+1,k)
     f = (i-1) + (j-1)*n1 + (k-1)*n1*(n2-1) + 1
@@ -169,8 +181,10 @@
        tface, &
        ncell, nfacemax, &
        boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3, &
-       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf, ofm, vmet)
     integer, value :: ncell, nfacemax, boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3
+    integer, value :: ofm, vmet   ! diffusive-metric = stencil (vmet = 2): the face metric of the pool smf at chunk offset ofm
+    real(R8) :: smf(3, 3, *)
     integer, value :: stress_dev, eddy_dev
     logical, value :: RANS
     real(R8), value :: sc_dev, sct_dev, prt_dev
@@ -226,7 +240,11 @@
     T_n10(5)=T_c(c5); T_n10(6)=T_c(c6)
     T_n10(7)=T_c(c7); T_n10(8)=T_c(c8)
     T_n10(9)=T_c(c9); T_n10(10)=T_c(c10)
-    M1l = M(:,:,i,j,k); M2l = M(:,:,i,j,k+1)
+    if ( vmet == 2 ) then   ! stencil (Lib_Stencil_Metrics): Mav = (Mf + Mf)/2 = Mf exactly in diff_physics.inc
+      M1l = smf(:,:,ofm + (i-1) + n1*((j-1) + n2*k) + 1); M2l = M1l
+    else
+      M1l = M(:,:,i,j,k); M2l = M(:,:,i,j,k+1)
+    end if
     nrm(1)=fm3(1,i,j,k); nrm(2)=fm3(2,i,j,k); nrm(3)=fm3(3,i,j,k)
     area = fm3(4,i,j,k); wd1 = yn(i,j,k); wd2 = yn(i,j,k+1)
     f = (i-1) + (j-1)*n1 + (k-1)*n1*n2 + 1

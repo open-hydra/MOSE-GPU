@@ -46,10 +46,24 @@
 
         ! 5r-c: the values the branches used to index out of the per-block arrays
         Mrec_ = 0.0d0; ynrec_ = 0.0d0; Mgho_ = 0.0d0; yngho_ = 0.0d0; beta_ = 1.0d0
+        wdt_ = 0.0d0
+        igr_ = 0   ! diffusive-metric = stencil: the column of the group metrics of a mixed 101/201 or 200 face
+        if ( visc_metric_dev == 2 .and. ( bc_typ(idx) == 1 .or. bc_typ(idx) == 2 ) ) igr_ = bc_igs(idx)
+        ! ... and -1 on 666 (102): two gradients with the inverse-mean metric, as MOSE_open under every key
+        if ( visc_metric_dev == 2 .and. bc_typ(idx) == 666 ) igr_ = -1
+        if ( visc_metric_dev == 2 .and. bc_typ(idx) == 6 ) then
+          wdt_(1) = bc_wdts(1,idx); wdt_(2) = bc_wdts(2,idx)
+        end if
         if ( bc_typ(idx) == 1 .or. bc_typ(idx) == 666 ) then
           beta_  = beta(Im,Jm,Km)
           Mrec_  = m_f(:,:,Im,Jm,Km);  ynrec_ = yn(Im,Jm,Km)
           Mgho_  = m_f(:,:,Ig_,Jg_,Kg_); yngho_ = yn(Ig_,Jg_,Kg_)
+          ! the record metric as both metrics (the twins take their mean, = it exactly): with diffusive-metric = stencil the
+          ! face metric of the stencil at 101/201 (the lean twin then takes one face gradient), with connection-metric =
+          ! inverse-mean the inverse-mean metric of MOSE_open; 666 (102) the inverse-mean metric with either (MOSE_open)
+          if ( visc_metric_dev >= 1 ) then
+            Mrec_ = bc_mfs(:,:,idx); Mgho_ = Mrec_
+          end if
         else if ( bc_typ(idx) == 667 ) then
           ! MOSE_open 410: the connection twins on the ghost of the file. The wall distance of the ghost is that of the cell:
           ! the ghost yn is written behind the 101 faces only (MOSE_open Yn_Chimera takes the same for the 102)
@@ -58,6 +72,16 @@
           Mgho_  = m_f(:,:,Ig_,Jg_,Kg_); yngho_ = ynrec_
         else if ( bc_typ(idx) == 3 .or. bc_typ(idx) == 5 .or. bc_typ(idx) == 6 ) then
           Mrec_  = m_f(:,:,Im,Jm,Km);  ynrec_ = yn(Im,Jm,Km)
+          ! the walls take their gradient metric in Mgho_: the cell metric, with diffusive-metric = stencil the metric of
+          ! the wall face (Wall_Face_Stencils; the 301 wall temperature keeps the cell metric, Mrec_); 300 the face metric
+          Mgho_  = Mrec_
+          if ( visc_metric_dev == 2 ) then
+            if ( bc_typ(idx) == 3 ) then
+              Mrec_ = bc_mfs(:,:,idx)
+            else
+              Mgho_ = bc_mfs(:,:,idx)
+            end if
+          end if
         else if ( bc_typ(idx) == 2 ) then
           ! the rotational periodic seam (BC_Rotational_Periodic_Visc, 3D: the record of face 6): the metric and wall distance
           ! of the cell and of the source of its image, the cell next to the opposite k face (not turned: the routine turns it)
@@ -68,5 +92,8 @@
           if ( nb3_ == 1 ) then
             Mgho_ = m_f(:,:,Im,Jm,Kg_); yngho_ = ynrec_
           end if
+          ! the record metric as Mrec_ (BC_Rotational_Periodic_Visc takes it whole): the face metric of the stencil, or on a
+          ! 3-D sector the inverse-mean metric of MOSE_open (rM; the wedge computes it in the routine)
+          if ( visc_metric_dev == 2 .or. ( visc_metric_dev == 1 .and. nb3_ > 1 ) ) Mrec_ = bc_mfs(:,:,idx)
         end if
 #include "bc_record_apply.inc"

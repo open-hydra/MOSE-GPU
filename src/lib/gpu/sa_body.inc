@@ -89,7 +89,7 @@
       Gn(2) = ( PS(nt,i,j+1,k)/sum_jp - PS(nt,i,j-1,k)/sum_jm ) * 0.5d0
       Gn(3) = ( PS(nt,i,j,k+1)/sum_kp - PS(nt,i,j,k-1)/sum_km ) * 0.5d0
       do c = 1, 3
-        Gradnit(c) = Gn(1)*Metric(1,c,i,j,k) + Gn(2)*Metric(2,c,i,j,k) + Gn(3)*Metric(3,c,i,j,k)
+        Gradnit(c) = Gn(1)*MetricT(1,c,i,j,k) + Gn(2)*MetricT(2,c,i,j,k) + Gn(3)*MetricT(3,c,i,j,k)
       end do
       Gradnit2  = Gradnit(1)**2 + Gradnit(2)**2 + Gradnit(3)**2
       ! density gradient, the same differences of the sums of the species densities (MOSE_open 1.0.0 Lib_Spalart, 03741b5)
@@ -97,7 +97,7 @@
       Gn(2) = ( sum_jp - sum_jm ) * 0.5d0
       Gn(3) = ( sum_kp - sum_km ) * 0.5d0
       do c = 1, 3
-        Gradrho_(c) = Gn(1)*Metric(1,c,i,j,k) + Gn(2)*Metric(2,c,i,j,k) + Gn(3)*Metric(3,c,i,j,k)
+        Gradrho_(c) = Gn(1)*MetricC(1,c,i,j,k) + Gn(2)*MetricC(2,c,i,j,k) + Gn(3)*MetricC(3,c,i,j,k)
       end do
       ! the diffusion terms outside the flux div((mu + rho nu~) grad nu~)/sigma: the cb2 term and, with variable density,
       ! -(nu + nu~) grad rho . grad nu~ / sigma (Allmaras, Johnson, Spalart, ICCFD7-1902, 2012, eq. 9); the source below

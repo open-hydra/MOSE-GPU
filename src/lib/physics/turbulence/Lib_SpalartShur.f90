@@ -30,6 +30,7 @@ contains
     use MOSE_Global_m, only: ROTATING_FRAME
     use MOSE_Lib_RotatingFrame, only: obj_rot
     use MOSE_Field_m, only: ncell_total
+    use MOSE_Lib_Stencil_Metrics, only: stencil_vmet, stm
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -41,14 +42,23 @@ contains
       gv_f = 0d0; rc1_f = 0d0; rc2_f = 0d0
       !$acc enter data copyin(gv_f, rc1_f, rc2_f)
     end if
+    ! diffusive-metric = stencil (MOSE_open Source_Metrics): the velocity gradient with Ms, the strain-rate gradient with Msa
     do b = 1, domain % nb
       if ( .not. is_local_block(b) ) cycle
-      call Velocity_Gradient_Blk ( b, domain % blk(b) % m_f, domain % blk(b) % dim )
+      if ( stencil_vmet == 2 ) then
+        call Velocity_Gradient_Blk ( b, stm(b) % ms, domain % blk(b) % dim )
+      else
+        call Velocity_Gradient_Blk ( b, domain % blk(b) % m_f, domain % blk(b) % dim )
+      end if
     end do
     call Ghost_Velocity_Gradient ( domain )
     do b = 1, domain % nb
       if ( .not. is_local_block(b) ) cycle
-      call RC_Terms_Blk ( b, domain % blk(b) % m_f, ROTATING_FRAME, obj_rot % Omega_vec, domain % blk(b) % dim )
+      if ( stencil_vmet == 2 ) then
+        call RC_Terms_Blk ( b, stm(b) % msa, ROTATING_FRAME, obj_rot % Omega_vec, domain % blk(b) % dim )
+      else
+        call RC_Terms_Blk ( b, domain % blk(b) % m_f, ROTATING_FRAME, obj_rot % Omega_vec, domain % blk(b) % dim )
+      end if
     end do
 
   end subroutine RC_Prepare

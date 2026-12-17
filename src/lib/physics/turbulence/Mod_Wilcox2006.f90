@@ -48,6 +48,7 @@ contains
     use MOSE_Mod_MPI, only: is_local_block
     use MOSE_Global_m, only: ROTATING_FRAME
     use MOSE_Lib_RotatingFrame, only: obj_rot
+    use MOSE_Lib_Stencil_Metrics, only: stencil_vmet, stm
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -58,14 +59,25 @@ contains
     !$omp single
     do b = 1, domain % nb
       if ( .not. ( is_local_block(b) ) ) cycle
+        if ( stencil_vmet == 2 ) then   ! diffusive-metric = stencil: the cell metrics of the sources (Lib_Stencil_Metrics)
         call Wilcox_Blk ( b,                             &
-                          domain % blk(b) % m_f,         &
+                          stm(b) % ms, stm(b) % mst, stm(b) % msc,         &
                           domain % blk(b) % vol,         &
                           domain % blk(b) % dtlocal, obj_rans % point_implicit, &
                           obj_rans % k_energy_coupling,  &
                           ROTATING_FRAME,                &
                           obj_rot % Omega_vec,           &
                           domain % blk(b) % dim )
+        else
+        call Wilcox_Blk ( b,                             &
+                          domain % blk(b) % m_f, domain % blk(b) % m_f, domain % blk(b) % m_f,         &
+                          domain % blk(b) % vol,         &
+                          domain % blk(b) % dtlocal, obj_rans % point_implicit, &
+                          obj_rans % k_energy_coupling,  &
+                          ROTATING_FRAME,                &
+                          obj_rot % Omega_vec,           &
+                          domain % blk(b) % dim )
+        end if
     end do
     !$omp end single
 
@@ -73,7 +85,7 @@ contains
 
 
   !> Device Wilcox (2006) source over the block box: one cell per thread, wilcox_body.inc.
-  subroutine Wilcox_Blk ( b, Metric, Volume, dtl, pimp, k_energy_coupling, rotating_frame, omega_vec, n )
+  subroutine Wilcox_Blk ( b, Metric, MetricT, MetricC, Volume, dtl, pimp, k_energy_coupling, rotating_frame, omega_vec, n )
     use MOSE_Global_m
     use MOSE_Mod_Fluid, only: Strain_Tensor, Vorticity_Vector, Vorticity_Tensor
     use MOSE_Field_m, only: P_flat, R_flat, field_block_index_params
@@ -82,7 +94,8 @@ contains
     integer, intent(in) :: n(3)
     integer, intent(in) :: b
     integer :: boff, pi, pj
-    real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric
+    real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric, MetricT, MetricC   ! the cell metrics of the sources: velocity, turbulence variables,
+    ! density (all m_f with diffusive-metric = mean; Lib_Stencil_Metrics ms, mst, msc with stencil)
     real(kind=8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Volume
     real(kind=8), dimension(n(1), n(2), n(3)), intent(in) :: dtl   !< local time step (point-implicit destruction)
     logical, intent(in) :: pimp, k_energy_coupling, rotating_frame
@@ -97,8 +110,8 @@ contains
     ov1_ = omega_vec(1); ov2_ = omega_vec(2); ov3_ = omega_vec(3)
 
     call field_block_index_params(b, boff, pi, pj)
-    !$acc data copyin(Metric, Volume, dtl)
-    !$acc parallel loop collapse(3) gang vector present(P_flat, R_flat, Metric, Volume, dtl) &
+    !$acc data copyin(Metric, MetricT, MetricC, Volume, dtl)
+    !$acc parallel loop collapse(3) gang vector present(P_flat, R_flat, Metric, MetricT, MetricC, Volume, dtl) &
     !$acc&  private(Gtmp, Gradvel, Sij, Prod, Grw, Grad, Sij_hat, vort, Wij, Diss, Source)
     do k = 1, n(3)
     do j = 1, n(2)

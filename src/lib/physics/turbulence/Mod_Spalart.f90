@@ -53,6 +53,7 @@ contains
     use MOSE_Global_m, only: ROTATING_FRAME
     use MOSE_Lib_RotatingFrame, only: obj_rot
     use MOSE_Lib_SpalartShur, only: RC_Prepare
+    use MOSE_Lib_Stencil_Metrics, only: stencil_vmet, stm
 
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
@@ -65,25 +66,40 @@ contains
       call RC_Prepare ( domain )
       do b = 1, domain % nb
         if ( .not. ( is_local_block(b) ) ) cycle
-        call SA_RC_Source_Blk ( SAPASS, domain % blk(b) % r, domain % blk(b) % m_f, domain % blk(b) % vol, &
+        if ( stencil_vmet == 2 ) then   ! diffusive-metric = stencil: the cell metrics of the sources (Lib_Stencil_Metrics)
+        call SA_RC_Source_Blk ( SAPASS, domain % blk(b) % r, stm(b) % ms, stm(b) % mst, stm(b) % msc, domain % blk(b) % vol, &
                                 domain % blk(b) % yn, domain % blk(b) % rho_c, domain % blk(b) % mil_c, &
                                 domain % blk(b) % dtlocal, obj_rans % point_implicit, &
                                 ROTATING_FRAME, obj_rot % Omega_vec, domain % blk(b) % dim )
+        else
+        call SA_RC_Source_Blk ( SAPASS, domain % blk(b) % r, domain % blk(b) % m_f, domain % blk(b) % m_f, domain % blk(b) % m_f, domain % blk(b) % vol, &
+                                domain % blk(b) % yn, domain % blk(b) % rho_c, domain % blk(b) % mil_c, &
+                                domain % blk(b) % dtlocal, obj_rans % point_implicit, &
+                                ROTATING_FRAME, obj_rot % Omega_vec, domain % blk(b) % dim )
+        end if
       end do
     else if ( obj_rans % SAcomp ) then   ! SAcomp: the Paciorri-Sabetta correction of the production
       do b = 1, domain % nb
         if ( .not. ( is_local_block(b) ) ) cycle
-        call SA_Comp_Source_Blk ( SAPASS, domain % blk(b) % r, domain % blk(b) % m_f, domain % blk(b) % vol, &
+        if ( stencil_vmet == 2 ) then   ! diffusive-metric = stencil: the cell metrics of the sources (Lib_Stencil_Metrics)
+        call SA_Comp_Source_Blk ( SAPASS, domain % blk(b) % r, stm(b) % ms, stm(b) % mst, stm(b) % msc, domain % blk(b) % vol, &
                                   domain % blk(b) % yn, domain % blk(b) % rho_c, domain % blk(b) % mil_c, &
                                   domain % blk(b) % dtlocal, obj_rans % point_implicit, obj_rans % SAR, &
                                   ROTATING_FRAME, obj_rot % Omega_vec, domain % blk(b) % dim )
+        else
+        call SA_Comp_Source_Blk ( SAPASS, domain % blk(b) % r, domain % blk(b) % m_f, domain % blk(b) % m_f, domain % blk(b) % m_f, domain % blk(b) % vol, &
+                                  domain % blk(b) % yn, domain % blk(b) % rho_c, domain % blk(b) % mil_c, &
+                                  domain % blk(b) % dtlocal, obj_rans % point_implicit, obj_rans % SAR, &
+                                  ROTATING_FRAME, obj_rot % Omega_vec, domain % blk(b) % dim )
+        end if
       end do
     else
     do b = 1, domain % nb
       if ( .not. ( is_local_block(b) ) ) cycle
+        if ( stencil_vmet == 2 ) then   ! diffusive-metric = stencil: the cell metrics of the sources (Lib_Stencil_Metrics)
         call SA_Source_Blk ( SAPASS,                        &
                           domain % blk(b) % r,           &
-                          domain % blk(b) % m_f,         &
+                          stm(b) % ms, stm(b) % mst, stm(b) % msc,         &
                           domain % blk(b) % vol,         &
                           domain % blk(b) % yn,          &
                           domain % blk(b) % rho_c,       &
@@ -93,6 +109,20 @@ contains
                           ROTATING_FRAME,                &
                           obj_rot % Omega_vec,           &
                           domain % blk(b) % dim )
+        else
+        call SA_Source_Blk ( SAPASS,                        &
+                          domain % blk(b) % r,           &
+                          domain % blk(b) % m_f, domain % blk(b) % m_f, domain % blk(b) % m_f,         &
+                          domain % blk(b) % vol,         &
+                          domain % blk(b) % yn,          &
+                          domain % blk(b) % rho_c,       &
+                          domain % blk(b) % mil_c,       &
+                          domain % blk(b) % dtlocal, obj_rans % point_implicit, &
+                          obj_rans % SAR,                &
+                          ROTATING_FRAME,                &
+                          obj_rot % Omega_vec,           &
+                          domain % blk(b) % dim )
+        end if
     end do
     end if
     !$omp end single
@@ -102,7 +132,7 @@ contains
 
 
   !> Device SA source over the block box (the mirror of SST_Blk): one cell per thread, sa_body.inc.
-  subroutine SA_Source_Blk ( SAARG, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, pimp, &
+  subroutine SA_Source_Blk ( SAARG, Res, Metric, MetricT, MetricC, Volume, WDist, rho_c, mil_c, dtl, pimp, &
                           sar, rotating_frame, omega_vec, n)
     use MOSE_Global_m
     use MOSE_Mod_Fluid, only: Strain_Tensor, Vorticity_Vector
@@ -113,7 +143,8 @@ contains
     integer, intent(in) :: b
     integer :: boff, pi, pj
     real(kind=8), dimension(nprim, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(inout) :: Res
-    real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric
+    real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric, MetricT, MetricC   ! the cell metrics of the sources: velocity, turbulence variables,
+    ! density (all m_f with diffusive-metric = mean; Lib_Stencil_Metrics ms, mst, msc with stencil)
     real(kind=8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Volume, WDist
     real(kind=8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: rho_c, mil_c
     real(kind=8), dimension(n(1), n(2), n(3)), intent(in) :: dtl   !< local time step (point-implicit destruction)
@@ -133,9 +164,9 @@ contains
     ov1_ = omega_vec(1); ov2_ = omega_vec(2); ov3_ = omega_vec(3)
 
     call field_block_index_params(b, boff, pi, pj)
-    !$acc data copy(Res) copyin(Metric, Volume, WDist, rho_c, mil_c, dtl)
+    !$acc data copy(Res) copyin(Metric, MetricT, MetricC, Volume, WDist, rho_c, mil_c, dtl)
     !$acc parallel loop collapse(3) gang vector &
-    !$acc&  present(P_flat, R_flat, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
+    !$acc&  present(P_flat, R_flat, Res, Metric, MetricT, MetricC, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
     !$acc&  private(Gtmp, Gradvel, vort, Sij, Gn, Gradnit, Gradrho_)
     do k = 1, n(3)
     do j = 1, n(2)
@@ -152,7 +183,7 @@ contains
 
 
   !> The SAcomp twin (MOSE_SACOMP_KERNEL): the production times the Paciorri-Sabetta factor.
-  subroutine SA_Comp_Source_Blk ( SAARG, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, pimp, &
+  subroutine SA_Comp_Source_Blk ( SAARG, Res, Metric, MetricT, MetricC, Volume, WDist, rho_c, mil_c, dtl, pimp, &
                           sar, rotating_frame, omega_vec, n)
     use MOSE_Global_m
     use MOSE_Mod_Fluid, only: Strain_Tensor, Vorticity_Vector
@@ -164,7 +195,8 @@ contains
     integer, intent(in) :: b
     integer :: boff, pi, pj
     real(kind=8), dimension(nprim, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(inout) :: Res
-    real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric
+    real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric, MetricT, MetricC   ! the cell metrics of the sources: velocity, turbulence variables,
+    ! density (all m_f with diffusive-metric = mean; Lib_Stencil_Metrics ms, mst, msc with stencil)
     real(kind=8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Volume, WDist
     real(kind=8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: rho_c, mil_c
     real(kind=8), dimension(n(1), n(2), n(3)), intent(in) :: dtl   !< local time step (point-implicit destruction)
@@ -186,9 +218,9 @@ contains
     ov1_ = omega_vec(1); ov2_ = omega_vec(2); ov3_ = omega_vec(3)
 
     call field_block_index_params(b, boff, pi, pj)
-    !$acc data copy(Res) copyin(Metric, Volume, WDist, rho_c, mil_c, dtl)
+    !$acc data copy(Res) copyin(Metric, MetricT, MetricC, Volume, WDist, rho_c, mil_c, dtl)
     !$acc parallel loop collapse(3) gang vector &
-    !$acc&  present(P_flat, R_flat, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f, Rg_c_f) &
+    !$acc&  present(P_flat, R_flat, Res, Metric, MetricT, MetricC, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f, Rg_c_f) &
     !$acc&  private(Gtmp, Gradvel, vort, Sij, Gn, Gradnit, rhoi_, Gradrho_)
     do k = 1, n(3)
     do j = 1, n(2)
@@ -207,7 +239,7 @@ contains
 
 
   !> The -RC twin (MOSE_RC_KERNEL): the stored gradient and the correction factor fr1 on the production.
-  subroutine SA_RC_Source_Blk ( SAARG, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, pimp, &
+  subroutine SA_RC_Source_Blk ( SAARG, Res, Metric, MetricT, MetricC, Volume, WDist, rho_c, mil_c, dtl, pimp, &
                           rotating_frame, omega_vec, n)
     use MOSE_Global_m
     use MOSE_Mod_Fluid, only: Strain_Tensor, Vorticity_Vector
@@ -219,7 +251,8 @@ contains
     integer, intent(in) :: b
     integer :: boff, pi, pj
     real(kind=8), dimension(nprim, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(inout) :: Res
-    real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric
+    real(kind=8), dimension(3, 3, 1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Metric, MetricT, MetricC   ! the cell metrics of the sources: velocity, turbulence variables,
+    ! density (all m_f with diffusive-metric = mean; Lib_Stencil_Metrics ms, mst, msc with stencil)
     real(kind=8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: Volume, WDist
     real(kind=8), dimension(1-gc:n(1)+gc, 1-gc:n(2)+gc, 1-gc:n(3)+gc), intent(in) :: rho_c, mil_c
     real(kind=8), dimension(n(1), n(2), n(3)), intent(in) :: dtl   !< local time step (point-implicit destruction)
@@ -240,9 +273,9 @@ contains
     ov1_ = omega_vec(1); ov2_ = omega_vec(2); ov3_ = omega_vec(3)
 
     call field_block_index_params(b, boff, pi, pj)
-    !$acc data copy(Res) copyin(Metric, Volume, WDist, rho_c, mil_c, dtl)
+    !$acc data copy(Res) copyin(Metric, MetricT, MetricC, Volume, WDist, rho_c, mil_c, dtl)
     !$acc parallel loop collapse(3) gang vector &
-    !$acc&  present(P_flat, R_flat, gv_f, rc1_f, rc2_f, Res, Metric, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
+    !$acc&  present(P_flat, R_flat, gv_f, rc1_f, rc2_f, Res, Metric, MetricT, MetricC, Volume, WDist, rho_c, mil_c, dtl, rho_c_f, mil_c_f) &
     !$acc&  private(Gtmp, Gradvel, vort, Sij, Gn, Gradnit, Gradrho_)
     do k = 1, n(3)
     do j = 1, n(2)

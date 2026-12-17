@@ -75,6 +75,7 @@ contains
     use MOSE_Lib_Limiters, only: SD_space_order
     use MOSE_Lib_Shock_Detector, only: sd_dev
     use MOSE_Lib_RANS, only: mcdiff_dev
+    use MOSE_Lib_Stencil_Metrics, only: stencil_vmet, smfo
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     character(32) :: env
@@ -123,6 +124,14 @@ contains
         bt_ofm3(p+1) = bt_ofm3(p) + n1*n2*(n3+1)
       end if
     end do
+    ! diffusive-metric = stencil: the face-metric pools of Lib_Stencil_Metrics take the same chunk offsets (the pack
+    ! kernels index them with fi, as fm*p)
+    if ( stencil_vmet == 2 ) then
+      do p = 1, nloc
+        if ( smfo(1,bt_blk(p)) /= bt_ofm1(p) .or. smfo(2,bt_blk(p)) /= bt_ofm2(p) .or. smfo(3,bt_blk(p)) /= bt_ofm3(p) ) &
+          error stop 'pack_setup: the face-metric pools of diffusive-metric = stencil do not have the chunks of fm*p'
+      end do
+    end if
     p = nloc
     allocate ( fm1p(4, bt_ofm1(p) + (bt_n1(p)+1)*bt_n2(p)*bt_n3(p)) )
     allocate ( fm2p(4, bt_ofm2(p) + bt_n1(p)*(bt_n2(p)+1)*bt_n3(p)) )

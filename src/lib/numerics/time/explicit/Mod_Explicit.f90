@@ -406,11 +406,14 @@ contains
     use MOSE_Mod_MPI, only: is_local_block
     use MOSE_Mod_BC,  only: Setup_BC_Device_Flat
     use MOSE_Field_m, only: field_is_allocated, field_alloc, pack_P_to_flat, field_update_P_flat_device
+    use MOSE_Lib_Stencil_Metrics, only: Stencil_Device_Residency, Stencil_Mixed_Lists
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     integer :: b
 
+    call Stencil_Device_Residency ()   ! the face-metric pools of diffusive-metric = stencil (one element without it)
     if (.not. field_is_allocated()) call field_alloc ( domain )
+    call Stencil_Mixed_Lists ( domain )   ! diffusive-metric = stencil: the mixed interior faces (needs the flat offsets)
     call pack_P_to_flat ( domain )
     call field_update_P_flat_device ()
     do b = 1, domain % nb

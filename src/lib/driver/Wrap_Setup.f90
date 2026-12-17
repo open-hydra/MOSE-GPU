@@ -46,6 +46,8 @@ contains
     use MOSE_Mod_MPI, only: mpi_is_root, is_local_block
     use MOSE_Mod_GhostExchange, only: build_ghost_schedule, build_local_bc_index
     use MOSE_Mod_BC, only: Setup_BC_Device, Check_Device_Boundary_Types
+    use MOSE_Lib_Stencil_Metrics, only: Setup_Stencil_Metrics, stencil_vmet, stencil_on, rec_metric_mode
+    use MOSE_Lib_BC, only: visc_metric_dev, conn_fast_dev
     use MOSE_Mod_Explicit, only: Setup_Device_Residency
 
     implicit none
@@ -105,6 +107,27 @@ contains
     do m = 1, simulation%config%MGL
       call Setup_BC_Device ( simulation%domain(m) )
     end do
+
+    ! diffusive-metric = stencil (MOSE_open 1.0.0): the face and source metrics from the differences of the cell centres,
+    ! with the nodes and the ghost metrics of every block still held (before deallocate_remote_computation_data)
+    ! (one set of stencil arrays: the multigrid levels would overwrite each other)
+    if ( stencil_on .and. simulation%config%MGL > 1 ) &
+      error stop 'diffusive-metric = stencil is not yet on the GPU with more than one multigrid level: use mean'
+    ! with more than one multigrid level the record metrics of connection-metric = inverse-mean are not applied (one set of
+    ! arrays): the cell metrics, with a note
+    if ( simulation%config%MGL > 1 ) then
+      if ( mpi_is_root ) write(*,'(A)') ' [metric] more than one multigrid level: connection-metric = inverse-mean not applied'// &
+                                        ' (the cell metrics at the connections)'
+    else
+      call Setup_Stencil_Metrics ( simulation%domain(1), wall_ghost_key )
+    end if
+    if ( rec_metric_mode > 0 ) then
+      ! the records take the face metric of the stencil (2) or the inverse-mean metric of MOSE_open at the connections (1);
+      ! with the stencil the connections take their lean twin, the one with the stencil branch
+      visc_metric_dev = rec_metric_mode
+      if ( rec_metric_mode == 2 ) conn_fast_dev = 2
+      !$acc update device(visc_metric_dev, conn_fast_dev)
+    end if
 
     ! Print simulation info onto the logfile/shell.
     if (mpi_is_root) then

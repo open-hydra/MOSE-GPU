@@ -43,6 +43,20 @@
         Grad(s, ic) = (w(c8,s)*irt2 - w(c7,s)*irt1 + w(c10,s)*irt4 - w(c9,s)*irt3)*0.25d0
       end do
     end if
+#ifdef DCUF_MIXED
+    ! --- diffusive-metric = stencil, a mixed face: the metric of the group of each quantity (MOSE_open Diffusive_Flux with
+    ! Mg: 1 species and scalars, 2 temperature, 3 velocity, 4 turbulence variables), from Mgl of the mixed kernel ---
+    do iv = 1, nprim
+      gq_ = 1
+      if ( iv == np ) gq_ = 2
+      if ( iv >= nu .and. iv <= nw ) gq_ = 3
+      if ( nrans > 0 .and. iv >= nt ) gq_ = 4
+      gg1 = Grad(iv,1); gg2 = Grad(iv,2); gg3 = Grad(iv,3)
+      Grad(iv,1) = gg1*Mgl(1,1,gq_) + gg2*Mgl(2,1,gq_) + gg3*Mgl(3,1,gq_)
+      Grad(iv,2) = gg1*Mgl(1,2,gq_) + gg2*Mgl(2,2,gq_) + gg3*Mgl(3,2,gq_)
+      Grad(iv,3) = gg1*Mgl(1,3,gq_) + gg2*Mgl(2,3,gq_) + gg3*Mgl(3,3,gq_)
+    end do
+#else
     ! --- metric transform: Grad = Grad . (0.5*(M1+M2)) ---
     Mav = 0.5d0*(M1l + M2l)
     do iv = 1, nprim
@@ -51,6 +65,7 @@
       Grad(iv,2) = gg1*Mav(1,2) + gg2*Mav(2,2) + gg3*Mav(3,2)
       Grad(iv,3) = gg1*Mav(1,3) + gg2*Mav(2,3) + gg3*Mav(3,3)
     end do
+#endif
     ! --- face-averaged primitive ---
     do iv = 1, nprim
       Primf(iv) = 0.5d0*(p1(iv) + p2(iv))

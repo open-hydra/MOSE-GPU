@@ -14,11 +14,12 @@
               call BC_Connection_Eul ( PWARG, r, beta_, dlc4_, nb1_, nb2_, nb3_, &
                                            Im, Jm, Km, Fm, normal, area )
             end if
-            if (VISC) then
+            ! 667 (MOSE_open 410): no viscous flux, as MOSE_open (Mod_BC_Fluxes: only BC_Connection_Eul)
+            if (VISC .and. bc_typ(idx) /= 667) then
               if (conn_fast_dev == 2) then
                 call BC_Connection_Visc_lean ( PWARG, r, Mrec_, Mgho_, &
                                                ynrec_, yngho_, bc_pg(:,:,idx), &
-                                               nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area )
+                                               nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area, bc_mgs, igr_ )
               else if (conn_fast_dev == 1) then
                 call BC_Connection_Visc_fast ( PWARG, r, Mrec_, Mgho_, &
                                                ynrec_, yngho_, bc_pg(:,:,idx), &
@@ -38,7 +39,7 @@
             ! metric and wall distance of the cell and of its k ghost gathered there as in bc_record_body.inc
             if (VISC .and. seam_visc_dev == 1) &
               call BC_Rotational_Periodic_Visc ( PWARG, r, Mrec_, Mgho_, ynrec_, yngho_, nb1_, nb2_, nb3_, &
-                                                 Im, Jm, Km, Fm, normal, area, delthe )
+                                                 Im, Jm, Km, Fm, normal, area, delthe, bc_mgs, igr_ )
           case (3)   ! symmetry
             call BC_Symmetry_Eul ( PWARG, r, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, &
                                        normal, area, Bound_Dl, Int_Dl )
@@ -50,13 +51,13 @@
                                        normal, area, Bound_Dl, Int_Dl )
             if (VISC) &
               call BC_Wall_Heat_dev ( PWARG, r, Mrec_, ynrec_, &
-                                      nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area, bc_tw(idx) )
+                                      nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area, bc_tw(idx), Mgho_ )
           case (6)   ! isothermal no-slip wall: Euler pressure + viscous stress + conduction
             call BC_Symmetry_Eul ( PWARG, r, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, &
                                        normal, area, Bound_Dl, Int_Dl )
             if (VISC) &
               call BC_Wall_Temperature_dev ( PWARG, r, Mrec_, ynrec_, &
-                                             nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area, bc_tw(idx) )
+                                             nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area, bc_tw(idx), Mgho_, wdt_ )
           case (4, 25)   ! inflow/outflow (25: MOSE_open 408, the same closure). Falls back to symmetry on closed (outflow) inlet.
             call BC_Inflow_Outflow ( PWARG, r, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area, &
                                          bc_tvec(:,idx), bc_mach(idx), bc_t0(idx), bc_p0(idx), &
@@ -92,11 +93,9 @@
             ! NB: host case(1001) has NO symmetry fallback on ierr==1 (adds no flux) -- mirror that.
         end select
         ! MOSE_open 1.0.0 (5092eb2): with k in the total energy (stress_dev = 2) the -2/3 rho k of the boundary cell acts on
-        ! the open faces (400-408, 420, 501) as a pressure; one call site for all of them. Not on 667 (410): here it runs the
-        ! viscous flux of the connection, whose stress already holds -2/3 rho k (MOSE_open 410 has no viscous flux and takes
-        ! this term instead; it joins the list if that flux is dropped)
+        ! the open faces (400-408, 410, 420, 501) as a pressure; one call site for all of them
         if (stress_dev == 2) then
           if (bc_typ(idx) == 4 .or. bc_typ(idx) == 11 .or. bc_typ(idx) == 22 .or. bc_typ(idx) == 24 .or. &
-              bc_typ(idx) == 25 .or. bc_typ(idx) == 1001) &
+              bc_typ(idx) == 25 .or. bc_typ(idx) == 667 .or. bc_typ(idx) == 1001) &
             call BC_Open_Turbulent_Stress ( PWARG, r, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area )
         end if

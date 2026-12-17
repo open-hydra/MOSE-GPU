@@ -224,6 +224,14 @@ contains
     ! MOSE_open 1.0.0 (601cef9) fills the ghosts of the walls (301, 302, 103) and of the 400 faces once, from the wall
     ! values (Lib_Ghost Ghost_Wall): wall-ghost = wall-value, under which extrapolation-ghost and rans-wall-ghost do not act
     ! (they describe the fills of MOSE_open before 601cef9: cubic, and the copy before the RANS sources)
+    ! diffusive-metric (MOSE_open 1.0.0 [MOSE-Numerics], 427c44b): stencil | mean; absent, stencil, the default of MOSE_open
+    ! 1.0.0 (the whole stencil path is on the device; the GPU dialect keeps mean)
+    call copy(fini, sN, 'diffusive-metric', gs, 'diffusive-metric')
+    if (.not. has(fini, gs, 'diffusive-metric')) &
+      call put(fini, gs, 'diffusive-metric', 'stencil', 'MOSE_open 1.0.0 default (427c44b): the face metrics of the stencil')
+    ! connection-metric: MOSE_open 1.0.0 takes, with mean, the inverse-mean metric at 101/201, 102 and 3-D 200 (d1f189c)
+    if (.not. has(fini, gs, 'connection-metric')) &
+      call put(fini, gs, 'connection-metric', 'inverse-mean', 'MOSE_open 1.0.0 (d1f189c): inverse-mean metric at the connections')
     if (.not. has(fini, gs, 'wall-ghost')) &
       call put(fini, gs, 'wall-ghost', 'wall-value', 'MOSE_open 1.0.0 Ghost_Wall (601cef9): walls and 400 faces from the wall values')
     if (.not. has(fini, gs, 'rans-wall-ghost')) &

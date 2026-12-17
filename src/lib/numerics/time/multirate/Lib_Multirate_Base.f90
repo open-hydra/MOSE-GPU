@@ -183,7 +183,8 @@ module MOSE_Lib_Multirate_Base
   type, public :: mr_cl_type
     integer :: n = 0
     integer,  allocatable :: c(:), pf(:,:), ijk(:,:), bo(:), pp(:,:)
-    real(R8), allocatable :: vol(:), met(:,:,:), wd(:)
+    real(R8), allocatable :: vol(:), met(:,:,:,:), wd(:)   ! met(3,3,2,n): the cell metrics of the sources, 1 the velocity,
+    ! 2 the turbulence variables (the same m_f with diffusive-metric = mean; Lib_Stencil_Metrics ms and mst with stencil)
   end type mr_cl_type
   type(mr_fl_type), allocatable, public :: mrfl(:,:)   ! (3, 0:MR_LMAX_HARD)
   !> ... and the ghost fill of a list level (Lib_Extrapolation Fill_Ghost_Cell_local): the physical boundary records of the
@@ -207,7 +208,9 @@ module MOSE_Lib_Multirate_Base
   type, public :: mr_bl_type
     integer :: n = 0
     integer,  allocatable :: rec(:), rb(:)
-    real(R8), allocatable :: gn(:,:), gdl(:,:), gm(:,:,:,:), gy(:,:)   ! (4,n), (6,n), (3,3,2,n), (3,n)
+    real(R8), allocatable :: gn(:,:), gdl(:,:), gm(:,:,:,:), gy(:,:)   ! (4,n), (6,n), (3,3,2,n), (6,n)
+    ! gy: 1-2 the wall distances, 3 beta, 4-5 the 302 wall-temperature differences along the wall (stencil), 6 the column of
+    ! the group metrics of a mixed 101/201 or 2-D 200 face (stencil; 0 = none)
   end type mr_bl_type
   type(mr_bl_type), allocatable, public :: mrbl(:,:)   ! (6, 0:MR_LMAX_HARD)
   !> ... and the thermo cache of a list level (Mod_Thermo_Cache Refresh_Thermo_Cache): the cells the box refresh sweeps,
@@ -512,6 +515,7 @@ contains
     use MOSE_Types_m, only: MOSE_domain_type
     use MOSE_Global_m, only: gc
     use MOSE_Mod_MPI,  only: is_local_block
+    use MOSE_Lib_Stencil_Metrics, only: rec_metric_mode, bc_mfs, bc_wdts, bc_igs
     implicit none
     type(MOSE_domain_type), intent(in) :: domain
     integer, intent(in) :: l_
@@ -555,7 +559,7 @@ contains
       bl(f)%n = nrec(f)
       e = max(nrec(f), 1)
       allocate ( bl(f)%rec(e), bl(f)%rb(e), bl(f)%gn(4,e), bl(f)%gdl(6,e), bl(f)%gm(3,3,2,e), &
-                 bl(f)%gy(3,e) )
+                 bl(f)%gy(6,e) )
       bl(f)%rec = 1; bl(f)%rb = 1; bl(f)%gn = 0.0_R8; bl(f)%gdl = 0.0_R8; bl(f)%gm = 0.0_R8
       bl(f)%gy = 0.0_R8
     end do
@@ -624,6 +628,20 @@ contains
             bl(f)%gm(:,:,1,e) = bk%m_f(:,:,Im,Jm,Km); bl(f)%gy(1,e) = bk%yn(Im,Jm,Km)
             bl(f)%gm(:,:,2,e) = bk%m_f(:,:,Ig_,Jg_,Kg_); bl(f)%gy(2,e) = bl(f)%gy(1,e)
           end if
+          ! the record metrics of bc_record_body.inc (Lib_Stencil_Metrics): with connection-metric = inverse-mean (1) or
+          ! diffusive-metric = stencil (2) the metric of the 101/201 and 102 records as both metrics; with the stencil also
+          ! the face metric of 300 and of the 2-D 200, the wall metric of 301/302, the wall-temperature differences of 302 and
+          ! the column of the group metrics of a mixed face
+          if ( rec_metric_mode >= 1 .and. ( t == 1 .or. t == 666 ) ) then
+            bl(f)%gm(:,:,1,e) = bc_mfs(:,:,idx); bl(f)%gm(:,:,2,e) = bc_mfs(:,:,idx)
+          end if
+          if ( rec_metric_mode == 2 ) then
+            if ( t == 3 .or. t == 2 ) bl(f)%gm(:,:,1,e) = bc_mfs(:,:,idx)
+            if ( t == 5 .or. t == 6 ) bl(f)%gm(:,:,2,e) = bc_mfs(:,:,idx)
+            if ( t == 6 ) bl(f)%gy(4:5,e) = bc_wdts(:,idx)
+            if ( t == 1 .or. t == 2 ) bl(f)%gy(6,e) = real(bc_igs(idx), R8)
+            if ( t == 666 ) bl(f)%gy(6,e) = -1.0_R8   ! 102: two gradients (the lean twin)
+          end if
         end do
         lo = lo + domain % n_bf(b,fc)
       end do
@@ -662,7 +680,7 @@ contains
       type(mr_bl_type), intent(inout) :: lst
       integer :: n, e, k, t, tmin, tnext, nt
       integer,  allocatable :: perm(:), irec(:), irb(:)
-      real(R8), allocatable :: tgn(:,:), tgdl(:,:), tgm(:,:,:,:), tgy(:,:)
+      real(R8), allocatable :: tgn(:,:), tgdl(:,:), tgm(:,:,:,:), tgy(:,:)   ! tgy(6,n)
       n = lst%n
       allocate ( perm(n) )
       k = 0; nt = 0
@@ -684,7 +702,7 @@ contains
       end do
       if ( k /= n ) error stop 'mr_gather_bc_list: the type sort lost records'
       if ( nt > 1 ) then
-        allocate ( irec(n), irb(n), tgn(4,n), tgdl(6,n), tgm(3,3,2,n), tgy(3,n) )
+        allocate ( irec(n), irb(n), tgn(4,n), tgdl(6,n), tgm(3,3,2,n), tgy(6,n) )
         do e = 1, n
           irec(e) = lst%rec(perm(e)); irb(e) = lst%rb(perm(e))
           tgn(:,e) = lst%gn(:,perm(e)); tgdl(:,e) = lst%gdl(:,perm(e))

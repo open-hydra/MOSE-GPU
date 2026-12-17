@@ -109,6 +109,23 @@ contains
 #include "diff_cuf_list_kernel.inc"
 #undef MOSE_MCDIFF_KERNEL
 #undef DCUF_KL
+! diffusive-metric = stencil: the fix-up of the mixed interior faces (group metrics), production and _mc twins
+#define DCUF_KX diff_cuf_mixed
+#include "diff_cuf_mixed_kernel.inc"
+#undef DCUF_KX
+#define MOSE_MCDIFF_KERNEL
+#define DCUF_KX diff_cuf_mixed_mc
+#include "diff_cuf_mixed_kernel.inc"
+#undef MOSE_MCDIFF_KERNEL
+#undef DCUF_KX
+#define DCUF_KXL diff_cuf_mixed_list
+#include "diff_cuf_mixed_list_kernel.inc"
+#undef DCUF_KXL
+#define MOSE_MCDIFF_KERNEL
+#define DCUF_KXL diff_cuf_mixed_list_mc
+#include "diff_cuf_mixed_list_kernel.inc"
+#undef MOSE_MCDIFF_KERNEL
+#undef DCUF_KXL
 
   ! ============================================================================
   ! HOST LAUNCHER — CUF pass-1 (host_data) + OpenACC pass-2 (diffusive sign).
@@ -120,6 +137,7 @@ contains
     use MOSE_Field_m,    only: P_flat, R_flat, field_block_index_params, ncell_total, rho_c_f, T_c_f
     use MOSE_Lib_RANS,   only: sc_dev, sct_dev, prt_dev, stress_dev, eddy_dev, mcdiff_dev
     use MOSE_Lib_Multirate_Base, only: mr_q_flux
+    use MOSE_Lib_Stencil_Metrics, only: smf1, smf2, smf3, smfo, stencil_vmet
     use openacc, only: acc_get_cuda_stream, acc_async_sync, acc_handle_kind
     integer, intent(in) :: b
     integer, dimension(3), intent(in) :: n
@@ -134,8 +152,13 @@ contains
     integer(kind=cuda_stream_kind) :: strm
     type(dim3) :: grid, tblock
     integer :: o1, o2, o3, h1, h2, h3, nfc_
+    integer :: of1_, of2_, of3_   ! diffusive-metric = stencil: the chunk offsets of the block in the face-metric pools
     if (.not. VISC) return
     call dcuf_init_tables()
+    of1_ = 0; of2_ = 0; of3_ = 0
+    if (stencil_vmet == 2) then
+      of1_ = smfo(1,b); of2_ = smfo(2,b); of3_ = smfo(3,b)
+    end if
     n1=n(1); n2=n(2); n3=n(3)
     nfacemax = size(dfhat, 1)
     call field_block_index_params(b, boff, pi, pj)
@@ -151,17 +174,19 @@ contains
     if (nfc_ > 0) then
     grid = dim3((nfc_ + 127)/128, 1, 1)
     call Diffusive_Face_Thermo_Fill ( b, 1, n, o1, h1, o2, h2, o3, h3 )   ! same queue as pass 1: stream-ordered before it reads tface
-    !$acc host_data use_device(P_flat, dfhat, fm1, M, yn, rho_c_f, T_c_f, tface)
+    !$acc host_data use_device(P_flat, dfhat, fm1, M, yn, rho_c_f, T_c_f, tface, smf1)
     if (mcdiff_dev) then
     call diff_cuf_i_mc<<<grid,tblock,0,strm>>>(P_flat, dfhat, fm1, M, yn, rho_c_f, T_c_f, tface, &
          ncell_total, nfacemax, boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3, &
-         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf1, of1_, stencil_vmet)
     else
     call diff_cuf_i<<<grid,tblock,0,strm>>>(P_flat, dfhat, fm1, M, yn, rho_c_f, T_c_f, tface, &
          ncell_total, nfacemax, boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3, &
-         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf1, of1_, stencil_vmet)
     end if
     !$acc end host_data
+    if (stencil_vmet == 2) call Diffusive_Mixed_Fixup ( b, 1, dfhat, nfacemax, tface, size(tface,1), size(tface,2), 0, strm, &
+                                                     o1, h1, o2, h2, o3, h3 )
     ! NO per-direction pass-2 -- the three directions land in dfhat/dfhat_j/dfhat_k
     ! and the ONE fused pass-2 (Flux_Pass2_Fused, Mod_Fluxes) consumes all six buffers.
     ! (tface stays ONE buffer: consumed by the pass-1 launch of ITS direction, above.)
@@ -173,17 +198,19 @@ contains
     if (nfc_ > 0) then
     grid = dim3((nfc_ + 127)/128, 1, 1)
     call Diffusive_Face_Thermo_Fill ( b, 2, n, o1, h1, o2, h2, o3, h3 )
-    !$acc host_data use_device(P_flat, dfhat_j, fm2, M, yn, rho_c_f, T_c_f, tface)
+    !$acc host_data use_device(P_flat, dfhat_j, fm2, M, yn, rho_c_f, T_c_f, tface, smf2)
     if (mcdiff_dev) then
     call diff_cuf_j_mc<<<grid,tblock,0,strm>>>(P_flat, dfhat_j, fm2, M, yn, rho_c_f, T_c_f, tface, &
          ncell_total, nfacemax, boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3, &
-         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf2, of2_, stencil_vmet)
     else
     call diff_cuf_j<<<grid,tblock,0,strm>>>(P_flat, dfhat_j, fm2, M, yn, rho_c_f, T_c_f, tface, &
          ncell_total, nfacemax, boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3, &
-         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf2, of2_, stencil_vmet)
     end if
     !$acc end host_data
+    if (stencil_vmet == 2) call Diffusive_Mixed_Fixup ( b, 2, dfhat_j, nfacemax, tface, size(tface,1), size(tface,2), 0, strm, &
+                                                     o1, h1, o2, h2, o3, h3 )
 
     ! ---- k-direction ----
     end if
@@ -192,17 +219,19 @@ contains
     if (nfc_ > 0) then
     grid = dim3((nfc_ + 127)/128, 1, 1)
     call Diffusive_Face_Thermo_Fill ( b, 3, n, o1, h1, o2, h2, o3, h3 )
-    !$acc host_data use_device(P_flat, dfhat_k, fm3, M, yn, rho_c_f, T_c_f, tface)
+    !$acc host_data use_device(P_flat, dfhat_k, fm3, M, yn, rho_c_f, T_c_f, tface, smf3)
     if (mcdiff_dev) then
     call diff_cuf_k_mc<<<grid,tblock,0,strm>>>(P_flat, dfhat_k, fm3, M, yn, rho_c_f, T_c_f, tface, &
          ncell_total, nfacemax, boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3, &
-         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf3, of3_, stencil_vmet)
     else
     call diff_cuf_k<<<grid,tblock,0,strm>>>(P_flat, dfhat_k, fm3, M, yn, rho_c_f, T_c_f, tface, &
          ncell_total, nfacemax, boff, pi, pj, gc, n1, n2, n3, o1, o2, o3, h1, h2, h3, &
-         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf3, of3_, stencil_vmet)
     end if
     !$acc end host_data
+    if (stencil_vmet == 2) call Diffusive_Mixed_Fixup ( b, 3, dfhat_k, nfacemax, tface, size(tface,1), size(tface,2), 0, strm, &
+                                                     o1, h1, o2, h2, o3, h3 )
 
     end if
   end subroutine Diffusive_Flux
@@ -453,11 +482,12 @@ contains
     use MOSE_Field_m,    only: P_flat, ncell_total, rho_c_f, T_c_f
     use MOSE_Lib_RANS,   only: sc_dev, sct_dev, prt_dev, stress_dev, eddy_dev, mcdiff_dev
     use MOSE_Pack_m
+    use MOSE_Lib_Stencil_Metrics, only: smf1, smf2, smf3, stencil_vmet
     use openacc, only: acc_get_cuda_stream, acc_async_sync, acc_handle_kind
     integer, intent(in) :: ib
     integer(kind=cuda_stream_kind) :: strm
     type(dim3) :: grid, tblock
-    integer :: nl
+    integer :: nl, p_
     if (.not. VISC) return
     call dcuf_init_tables()
     nl = size(bt_n1)
@@ -466,54 +496,107 @@ contains
     if ( pbat(ib)%ncb(1) > 0 ) then
       grid = dim3(pbat(ib)%ncb(1), 1, 1)
       call Diffusive_Face_Thermo_Fill_Pack ( ib, 1 )
-      !$acc host_data use_device(P_flat, dfhp1, fm1p, Mp, ynp, rho_c_f, T_c_f, tfp, cb_p, cb_t0, bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm1, bt_ofh)
+      !$acc host_data use_device(P_flat, dfhp1, fm1p, Mp, ynp, rho_c_f, T_c_f, tfp, cb_p, cb_t0, bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm1, bt_ofh, smf1)
       if (mcdiff_dev) then
       call diff_cuf_i_pack_mc<<<grid,tblock,0,strm>>>(P_flat, dfhp1, fm1p, Mp, ynp, rho_c_f, T_c_f, tfp, ncell_total, nfp1, size(fm1p,2), ntfp, &
            cb_p, cb_t0, cb_n(0,1,ib), bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm1, bt_ofh, nl, gc, &
-           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf1, stencil_vmet)
       else
       call diff_cuf_i_pack<<<grid,tblock,0,strm>>>(P_flat, dfhp1, fm1p, Mp, ynp, rho_c_f, T_c_f, tfp, ncell_total, nfp1, size(fm1p,2), ntfp, &
            cb_p, cb_t0, cb_n(0,1,ib), bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm1, bt_ofh, nl, gc, &
-           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf1, stencil_vmet)
       end if
       !$acc end host_data
+      if (stencil_vmet == 2) then   ! the mixed faces of the blocks of the batch, after the pass 1 of direction 1
+        do p_ = pbat(ib)%pA, pbat(ib)%pB
+          call Diffusive_Mixed_Fixup ( bt_blk(p_), 1, dfhp1, nfp1, tfp, size(tfp,1), size(tfp,2), bt_ofh(1,p_), strm, &
+                                       1, huge(1), 1, huge(1), 1, huge(1) )
+        end do
+      end if
     end if
     if ( pbat(ib)%ncb(2) > 0 ) then
       grid = dim3(pbat(ib)%ncb(2), 1, 1)
       call Diffusive_Face_Thermo_Fill_Pack ( ib, 2 )
-      !$acc host_data use_device(P_flat, dfhp2, fm2p, Mp, ynp, rho_c_f, T_c_f, tfp, cb_p, cb_t0, bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm2, bt_ofh)
+      !$acc host_data use_device(P_flat, dfhp2, fm2p, Mp, ynp, rho_c_f, T_c_f, tfp, cb_p, cb_t0, bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm2, bt_ofh, smf2)
       if (mcdiff_dev) then
       call diff_cuf_j_pack_mc<<<grid,tblock,0,strm>>>(P_flat, dfhp2, fm2p, Mp, ynp, rho_c_f, T_c_f, tfp, ncell_total, nfp2, size(fm2p,2), ntfp, &
            cb_p, cb_t0, cb_n(0,2,ib), bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm2, bt_ofh, nl, gc, &
-           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf2, stencil_vmet)
       else
       call diff_cuf_j_pack<<<grid,tblock,0,strm>>>(P_flat, dfhp2, fm2p, Mp, ynp, rho_c_f, T_c_f, tfp, ncell_total, nfp2, size(fm2p,2), ntfp, &
            cb_p, cb_t0, cb_n(0,2,ib), bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm2, bt_ofh, nl, gc, &
-           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf2, stencil_vmet)
       end if
       !$acc end host_data
+      if (stencil_vmet == 2) then   ! the mixed faces of the blocks of the batch, after the pass 1 of direction 2
+        do p_ = pbat(ib)%pA, pbat(ib)%pB
+          call Diffusive_Mixed_Fixup ( bt_blk(p_), 2, dfhp2, nfp2, tfp, size(tfp,1), size(tfp,2), bt_ofh(2,p_), strm, &
+                                       1, huge(1), 1, huge(1), 1, huge(1) )
+        end do
+      end if
     end if
     if ( pbat(ib)%ncb(3) > 0 ) then
       grid = dim3(pbat(ib)%ncb(3), 1, 1)
       call Diffusive_Face_Thermo_Fill_Pack ( ib, 3 )
-      !$acc host_data use_device(P_flat, dfhp3, fm3p, Mp, ynp, rho_c_f, T_c_f, tfp, cb_p, cb_t0, bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm3, bt_ofh)
+      !$acc host_data use_device(P_flat, dfhp3, fm3p, Mp, ynp, rho_c_f, T_c_f, tfp, cb_p, cb_t0, bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm3, bt_ofh, smf3)
       if (mcdiff_dev) then
       call diff_cuf_k_pack_mc<<<grid,tblock,0,strm>>>(P_flat, dfhp3, fm3p, Mp, ynp, rho_c_f, T_c_f, tfp, ncell_total, nfp3, size(fm3p,2), ntfp, &
            cb_p, cb_t0, cb_n(0,3,ib), bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm3, bt_ofh, nl, gc, &
-           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf3, stencil_vmet)
       else
       call diff_cuf_k_pack<<<grid,tblock,0,strm>>>(P_flat, dfhp3, fm3p, Mp, ynp, rho_c_f, T_c_f, tfp, ncell_total, nfp3, size(fm3p,2), ntfp, &
            cb_p, cb_t0, cb_n(0,3,ib), bt_n1, bt_n2, bt_n3, bt_boff, bt_pi, bt_pj, bt_ofm3, bt_ofh, nl, gc, &
-           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+           RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf3, stencil_vmet)
       end if
       !$acc end host_data
+      if (stencil_vmet == 2) then   ! the mixed faces of the blocks of the batch, after the pass 1 of direction 3
+        do p_ = pbat(ib)%pA, pbat(ib)%pB
+          call Diffusive_Mixed_Fixup ( bt_blk(p_), 3, dfhp3, nfp3, tfp, size(tfp,1), size(tfp,2), bt_ofh(3,p_), strm, &
+                                       1, huge(1), 1, huge(1), 1, huge(1) )
+        end do
+      end if
     end if
   end subroutine Diffusive_Flux_Pack
 
   !> The diffusive pass 1 of a multirate level on its face lists (Mod_Fluxes Fluxes_List): per direction the face thermo
   !> of the list (Diffusive_Face_Thermo_Fill_List), then the flux kernel, one launch each over every local block.
+  !> diffusive-metric = stencil: the mixed interior faces of block b, direction d, again with their group metrics
+  !> (diff_cuf_mixed), into the rows rowoff + row of the face buffer dfh and face thermo tf of the launching path, on the
+  !> stream of its pass 1 (right after it: tf still holds this direction).
+  subroutine Diffusive_Mixed_Fixup ( b, d, dfh, nrow, tf, ntr, ntfc, rowoff, strm, o1, h1, o2, h2, o3, h3 )
+    use MOSE_Global_m,   only: gc, nprim, RANS
+    use MOSE_Field_m,    only: P_flat, ncell_total, rho_c_f, T_c_f
+    use MOSE_Lib_RANS,   only: sc_dev, sct_dev, prt_dev, stress_dev, eddy_dev, mcdiff_dev
+    use MOSE_Lib_Stencil_Metrics, only: mxn, mxo, mxs, mx_c, mx_row, mx_fm, mx_yn, mx_mg, mx_ijk
+    integer, intent(in) :: b, d, nrow, ntr, ntfc, rowoff
+    integer, intent(in) :: o1, h1, o2, h2, o3, h3   ! the cells of the box whose faces pass 1 computed
+    real(R8), intent(inout) :: dfh(nrow, nprim)
+    real(R8), intent(in)    :: tf(ntr, ntfc)
+    integer(kind=cuda_stream_kind), intent(in) :: strm
+    type(dim3) :: grid, tblock
+    integer :: ne, eo
+    ne = mxn(d,b)
+    if ( ne <= 0 ) return
+    eo = mxo(d,b)
+    tblock = dim3(128, 1, 1)
+    grid = dim3((ne + 127)/128, 1, 1)
+    !$acc host_data use_device(P_flat, dfh, tf, mx_c, mx_row, mx_fm, mx_yn, mx_mg, mx_ijk, rho_c_f, T_c_f)
+    if (mcdiff_dev) then
+    call diff_cuf_mixed_mc<<<grid,tblock,0,strm>>>(P_flat, dfh, nrow, ntr, ne, eo, rowoff, d, mxs(1,d,b), mxs(2,d,b), &
+         mxs(3,d,b), mx_c, mx_row, mx_fm, mx_mg, mx_yn, rho_c_f, T_c_f, mx_ijk, o1, h1, o2, h2, o3, h3, tf, ncell_total, &
+         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+    else
+    call diff_cuf_mixed<<<grid,tblock,0,strm>>>(P_flat, dfh, nrow, ntr, ne, eo, rowoff, d, mxs(1,d,b), mxs(2,d,b), &
+         mxs(3,d,b), mx_c, mx_row, mx_fm, mx_mg, mx_yn, rho_c_f, T_c_f, mx_ijk, o1, h1, o2, h2, o3, h3, tf, ncell_total, &
+         RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+    end if
+    !$acc end host_data
+  end subroutine Diffusive_Mixed_Fixup
+
+
   subroutine Diffusive_Flux_List ( fl, dsel )
     use MOSE_Lib_Multirate_Base, only: mr_fl_type
+    use MOSE_Lib_Stencil_Metrics, only: stencil_vmet, mxmap1, mxmap2, mxmap3
     type(mr_fl_type), intent(inout) :: fl(3)
     integer, optional, intent(in) :: dsel   ! one direction only (mr-flux-fanout), else all three
     integer :: d, d0, d1
@@ -528,6 +611,17 @@ contains
       call Diffusive_Face_Thermo_Fill_List ( fl(d)%tf, fl(d)%c, fl(d)%sa, fl(d)%n, size(fl(d)%tf, 2) )
       call diff_list_launch ( fl(d)%dfh, fl(d)%n, d, fl(d)%c, fl(d)%sa, fl(d)%sb, fl(d)%sc, fl(d)%fm, fl(d)%mm, fl(d)%yn, &
                               fl(d)%tf, size(fl(d)%tf, 2) )
+      ! diffusive-metric = stencil: the mixed faces of the list again with the group metrics (after the list kernel, same queue)
+      if ( stencil_vmet == 2 ) then
+        select case (d)
+          case (1) ; call diff_list_mixed_launch ( fl(d)%dfh, fl(d)%n, d, fl(d)%c, fl(d)%sa, fl(d)%sb, fl(d)%sc, fl(d)%fm, &
+                                                   mxmap1, fl(d)%yn, fl(d)%tf, size(fl(d)%tf, 2) )
+          case (2) ; call diff_list_mixed_launch ( fl(d)%dfh, fl(d)%n, d, fl(d)%c, fl(d)%sa, fl(d)%sb, fl(d)%sc, fl(d)%fm, &
+                                                   mxmap2, fl(d)%yn, fl(d)%tf, size(fl(d)%tf, 2) )
+          case (3) ; call diff_list_mixed_launch ( fl(d)%dfh, fl(d)%n, d, fl(d)%c, fl(d)%sa, fl(d)%sb, fl(d)%sc, fl(d)%fm, &
+                                                   mxmap3, fl(d)%yn, fl(d)%tf, size(fl(d)%tf, 2) )
+        end select
+      end if
     end do
   end subroutine Diffusive_Flux_List
 
@@ -554,6 +648,34 @@ contains
     end if
     !$acc end host_data
   end subroutine diff_list_launch
+
+  !> diffusive-metric = stencil: the launch of diff_cuf_mixed_list on a face list (its mixed faces found by mxmap).
+  subroutine diff_list_mixed_launch ( dfh, ne, d, c, sa, sb, sc, fmg, mxmap, yng, tf, ntf )
+    use MOSE_Global_m,   only: nprim, RANS
+    use MOSE_Lib_Multirate_Base, only: mr_q
+    use MOSE_Field_m,    only: ncell_total, rho_c_f, T_c_f
+    use MOSE_Lib_RANS,   only: sc_dev, sct_dev, prt_dev, stress_dev, eddy_dev, mcdiff_dev
+    use MOSE_Lib_Stencil_Metrics, only: mx_mg
+    use openacc, only: acc_get_cuda_stream, acc_async_sync, acc_handle_kind
+    integer,  intent(in)    :: ne, d, ntf, c(ne), sa(ne), sb(ne), sc(ne)
+    integer,  intent(in)    :: mxmap(ncell_total)
+    real(R8), intent(in)    :: fmg(4, ne), yng(2, ne), tf(ne, ntf)
+    real(R8), intent(inout) :: dfh(ne, nprim)
+    integer(kind=cuda_stream_kind) :: strm
+    type(dim3) :: grid, tblock
+    tblock = dim3(128, 1, 1); grid = dim3((ne + 127)/128, 1, 1)
+    strm = acc_get_cuda_stream(int(mr_q, acc_handle_kind))
+    !$acc host_data use_device(P_flat, dfh, c, sa, sb, sc, fmg, mxmap, mx_mg, yng, rho_c_f, T_c_f, tf)
+    if (mcdiff_dev) then
+    call diff_cuf_mixed_list_mc<<<grid,tblock,0,strm>>>(P_flat, dfh, ne, d, c, sa, sb, sc, fmg, mxmap, mx_mg, yng, &
+         rho_c_f, T_c_f, tf, ncell_total, RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+    else
+    call diff_cuf_mixed_list<<<grid,tblock,0,strm>>>(P_flat, dfh, ne, d, c, sa, sb, sc, fmg, mxmap, mx_mg, yng, &
+         rho_c_f, T_c_f, tf, ncell_total, RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+    end if
+    !$acc end host_data
+  end subroutine diff_list_mixed_launch
+
 
   !> The face thermo of a face list (Diffusive_Face_Thermo_Fill on the faces of the list: the face of position e between
   !> the cells c(e) and c(e) + sa(e)), the statements of the box fill verbatim.

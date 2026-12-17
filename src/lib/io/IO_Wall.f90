@@ -156,6 +156,7 @@ contains
     use MOSE_Types_m
     use MOSE_Global_m
     use MOSE_Lib_BC
+    use MOSE_Lib_Stencil_Metrics, only: stencil_vmet, rec_wst, rec_wm, rec_wdt
     use MOSE_Mod_MPI, only: mpi_is_root, is_local_block, mpi_reduce_sum_r8_array
 
     implicit none
@@ -164,6 +165,7 @@ contains
     real(kind=8), dimension(8) :: Ovar
     integer :: f, lower, upper, i, b, bb, pv, Bm, Im, Jm, Km, Fm, Is, Js, Ks
     integer :: n_wall_total, wall_i
+    logical :: wst_   ! diffusive-metric = stencil: the record has a wall metric
     real(R8), allocatable :: wall_buf(:)
 
     ! Count total BC cells across all viscous faces
@@ -199,10 +201,23 @@ contains
           select case ( domain % bc(i) % type )
 
             case (5) ! wall q
+              wst_ = .false.
+              if ( stencil_vmet == 2 ) wst_ = rec_wst(i)   ! (rec_wst exists with the stencil only)
+              if ( wst_ ) then   ! diffusive-metric = stencil: the wall metric
+                call BC_Wall_Heat ( Im, Jm, Km, Fm, domain % blk(Bm), domain % bc(i) % qw, Ovar, Mw = rec_wm(:,:,i) )
+              else
               call BC_Wall_Heat ( Im, Jm, Km, Fm, domain % blk(Bm), domain % bc(i) % qw, Ovar )
+              end if
 
             case (6) ! wall T
+              wst_ = .false.
+              if ( stencil_vmet == 2 ) wst_ = rec_wst(i)
+              if ( wst_ ) then   ! diffusive-metric = stencil: the wall metric and wdT
+                call BC_Wall_Temperature ( Im, Jm, Km, Fm, domain % blk(Bm), domain % bc(i) % Tw, Ovar, &
+                                           Mw = rec_wm(:,:,i), wdT = rec_wdt(:,i) )
+              else
               call BC_Wall_Temperature ( Im, Jm, Km, Fm, domain % blk(Bm), domain % bc(i) % Tw, Ovar )
+              end if
 
             case (8) ! melting fuel - paraffin
               call BC_Wall_Melting ( Im, Jm, Km, Fm, domain % blk(Bm), domain % bc(i) % Tw, domain % bc(i) % qrad, Ovar )

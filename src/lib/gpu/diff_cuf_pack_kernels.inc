@@ -10,8 +10,10 @@
   attributes(global) launch_bounds(128) subroutine DCUF_PKI ( &
        w, dfhp, fm1p, Mp, ynp, rho_c, T_c, tfp, ncell, nfp, nfm, ntfl, cbp, cbt0, cb0, &
        tn1, tn2, tn3, tboff, tpi, tpj, tofm, tofh, nloc, gc, &
-       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf, vmet)
     integer, value :: ncell, nfp, nfm, ntfl, cb0, nloc, gc
+    integer, value :: vmet   ! diffusive-metric = stencil (vmet = 2): the face metric of the pool smf (the chunks of fm*p)
+    real(R8) :: smf(3, 3, *)
     integer, value :: stress_dev, eddy_dev
     logical, value :: RANS
     real(R8), value :: sc_dev, sct_dev, prt_dev
@@ -69,8 +71,12 @@
     T_n10(5)=T_c(c5); T_n10(6)=T_c(c6)
     T_n10(7)=T_c(c7); T_n10(8)=T_c(c8)
     T_n10(9)=T_c(c9); T_n10(10)=T_c(c10)
-    M1l = Mp(:,:,c1); M2l = Mp(:,:,c2)
     fi = tofm(p) + i + (n1+1)*((j-1) + n2*(k-1)) + 1
+    if ( vmet == 2 ) then   ! stencil (Lib_Stencil_Metrics): Mav = (Mf + Mf)/2 = Mf exactly in diff_physics.inc
+      M1l = smf(:,:,fi); M2l = M1l
+    else
+      M1l = Mp(:,:,c1); M2l = Mp(:,:,c2)
+    end if
     nrm(1)=fm1p(1,fi); nrm(2)=fm1p(2,fi); nrm(3)=fm1p(3,fi)
     area = fm1p(4,fi); wd1 = ynp(c1); wd2 = ynp(c2)
     f = tofh(1,p) + (i-1) + (j-1)*(n1-1) + (k-1)*(n1-1)*n2 + 1
@@ -88,8 +94,10 @@
   attributes(global) launch_bounds(128) subroutine DCUF_PKJ ( &
        w, dfhp, fm2p, Mp, ynp, rho_c, T_c, tfp, ncell, nfp, nfm, ntfl, cbp, cbt0, cb0, &
        tn1, tn2, tn3, tboff, tpi, tpj, tofm, tofh, nloc, gc, &
-       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf, vmet)
     integer, value :: ncell, nfp, nfm, ntfl, cb0, nloc, gc
+    integer, value :: vmet   ! diffusive-metric = stencil (vmet = 2): the face metric of the pool smf (the chunks of fm*p)
+    real(R8) :: smf(3, 3, *)
     integer, value :: stress_dev, eddy_dev
     logical, value :: RANS
     real(R8), value :: sc_dev, sct_dev, prt_dev
@@ -147,8 +155,12 @@
     T_n10(5)=T_c(c5); T_n10(6)=T_c(c6)
     T_n10(7)=T_c(c7); T_n10(8)=T_c(c8)
     T_n10(9)=T_c(c9); T_n10(10)=T_c(c10)
-    M1l = Mp(:,:,c1); M2l = Mp(:,:,c2)
     fi = tofm(p) + (i-1) + n1*(j + (n2+1)*(k-1)) + 1
+    if ( vmet == 2 ) then   ! stencil (Lib_Stencil_Metrics): Mav = (Mf + Mf)/2 = Mf exactly in diff_physics.inc
+      M1l = smf(:,:,fi); M2l = M1l
+    else
+      M1l = Mp(:,:,c1); M2l = Mp(:,:,c2)
+    end if
     nrm(1)=fm2p(1,fi); nrm(2)=fm2p(2,fi); nrm(3)=fm2p(3,fi)
     area = fm2p(4,fi); wd1 = ynp(c1); wd2 = ynp(c2)
     f = tofh(2,p) + (i-1) + (j-1)*n1 + (k-1)*n1*(n2-1) + 1
@@ -166,8 +178,10 @@
   attributes(global) launch_bounds(128) subroutine DCUF_PKK ( &
        w, dfhp, fm3p, Mp, ynp, rho_c, T_c, tfp, ncell, nfp, nfm, ntfl, cbp, cbt0, cb0, &
        tn1, tn2, tn3, tboff, tpi, tpj, tofm, tofh, nloc, gc, &
-       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev)
+       RANS, stress_dev, eddy_dev, sc_dev, sct_dev, prt_dev, smf, vmet)
     integer, value :: ncell, nfp, nfm, ntfl, cb0, nloc, gc
+    integer, value :: vmet   ! diffusive-metric = stencil (vmet = 2): the face metric of the pool smf (the chunks of fm*p)
+    real(R8) :: smf(3, 3, *)
     integer, value :: stress_dev, eddy_dev
     logical, value :: RANS
     real(R8), value :: sc_dev, sct_dev, prt_dev
@@ -225,8 +239,12 @@
     T_n10(5)=T_c(c5); T_n10(6)=T_c(c6)
     T_n10(7)=T_c(c7); T_n10(8)=T_c(c8)
     T_n10(9)=T_c(c9); T_n10(10)=T_c(c10)
-    M1l = Mp(:,:,c1); M2l = Mp(:,:,c2)
     fi = tofm(p) + (i-1) + n1*((j-1) + n2*k) + 1
+    if ( vmet == 2 ) then   ! stencil (Lib_Stencil_Metrics): Mav = (Mf + Mf)/2 = Mf exactly in diff_physics.inc
+      M1l = smf(:,:,fi); M2l = M1l
+    else
+      M1l = Mp(:,:,c1); M2l = Mp(:,:,c2)
+    end if
     nrm(1)=fm3p(1,fi); nrm(2)=fm3p(2,fi); nrm(3)=fm3p(3,fi)
     area = fm3p(4,fi); wd1 = ynp(c1); wd2 = ynp(c2)
     f = tofh(3,p) + (i-1) + (j-1)*n1 + (k-1)*n1*n2 + 1

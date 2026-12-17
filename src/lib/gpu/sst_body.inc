@@ -40,8 +40,8 @@
       Grw(1,3) = ( PS(nt  ,i,j,k+1)/sum_kp - PS(nt  ,i,j,k-1)/sum_km ) * 0.5d0
       Grw(2,3) = ( PS(nt+1,i,j,k+1)/sum_kp - PS(nt+1,i,j,k-1)/sum_km ) * 0.5d0
       do c = 1, 3
-        Grad(1,c) = Grw(1,1)*Metric(1,c,i,j,k) + Grw(1,2)*Metric(2,c,i,j,k) + Grw(1,3)*Metric(3,c,i,j,k)
-        Grad(2,c) = Grw(2,1)*Metric(1,c,i,j,k) + Grw(2,2)*Metric(2,c,i,j,k) + Grw(2,3)*Metric(3,c,i,j,k)
+        Grad(1,c) = Grw(1,1)*MetricT(1,c,i,j,k) + Grw(1,2)*MetricT(2,c,i,j,k) + Grw(1,3)*MetricT(3,c,i,j,k)
+        Grad(2,c) = Grw(2,1)*MetricT(1,c,i,j,k) + Grw(2,2)*MetricT(2,c,i,j,k) + Grw(2,3)*MetricT(3,c,i,j,k)
       end do
 
       ! Blending (gather Grad rows to contiguous temps for compute_F)

@@ -1518,6 +1518,7 @@ contains
     use MOSE_Lib_RANS,   only: mcdiff_dev
     use MOSE_Lib_Limiters, only: SD_space_order
     use MOSE_Lib_Shock_Detector, only: sd_dev
+    use MOSE_Lib_Stencil_Metrics, only: stencil_vmet, stm   ! diffusive-metric = stencil: the face metrics of the lists
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     integer, intent(in) :: L
@@ -1588,7 +1589,7 @@ contains
       mrcl(l_)%n = ncl
       r = max(ncl,1)
       allocate ( mrcl(l_)%c(r), mrcl(l_)%pf(6,r), mrcl(l_)%ijk(3,r), mrcl(l_)%bo(r), mrcl(l_)%pp(2,r), &
-                 mrcl(l_)%vol(r), mrcl(l_)%met(3,3,r), mrcl(l_)%wd(r) )
+                 mrcl(l_)%vol(r), mrcl(l_)%met(3,3,2,r), mrcl(l_)%wd(r) )
       mrcl(l_)%c = 0; mrcl(l_)%pf = 0; mrcl(l_)%ijk = 1; mrcl(l_)%bo = 0; mrcl(l_)%pp = 1
       mrcl(l_)%vol = 1.0_R8; mrcl(l_)%met = 0.0_R8; mrcl(l_)%wd = 0.0_R8
       ! fill
@@ -1626,6 +1627,12 @@ contains
                 fl%fm(1:4,e) = bk%fm3(1:4,i,j,k)
               end if
               fl%mm(:,:,1,e) = bk%m_f(:,:,i,j,k); fl%mm(:,:,2,e) = bk%m_f(:,:,i+di,j+dj,k+dk)
+              if ( stencil_vmet == 2 ) then   ! stencil: the face metric as both metrics (Lib_Stencil_Metrics)
+                if ( d == 1 ) fl%mm(:,:,1,e) = stm(b)%mf1(:,:,i,j,k)
+                if ( d == 2 ) fl%mm(:,:,1,e) = stm(b)%mf2(:,:,i,j,k)
+                if ( d == 3 ) fl%mm(:,:,1,e) = stm(b)%mf3(:,:,i,j,k)
+                fl%mm(:,:,2,e) = fl%mm(:,:,1,e)
+              end if
               fl%yn(1,e) = bk%yn(i,j,k); fl%yn(2,e) = bk%yn(i+di,j+dj,k+dk)
             end associate
           end do; end do; end do
@@ -1635,7 +1642,12 @@ contains
           ec = ec + 1
           mrcl(l_)%c(ec) = boff + (i+gc-1) + (j+gc-1)*pi + (k+gc-1)*pi*pj + 1
           mrcl(l_)%ijk(:,ec) = (/ i, j, k /); mrcl(l_)%bo(ec) = boff; mrcl(l_)%pp(:,ec) = (/ pi, pj /)
-          mrcl(l_)%vol(ec) = domain%blk(b)%vol(i,j,k); mrcl(l_)%met(:,:,ec) = domain%blk(b)%m_f(:,:,i,j,k)
+          mrcl(l_)%vol(ec) = domain%blk(b)%vol(i,j,k)
+          if ( stencil_vmet == 2 ) then   ! stencil: the cell metrics of the sources, velocity and turbulence variables
+            mrcl(l_)%met(:,:,1,ec) = stm(b)%ms(:,:,i,j,k); mrcl(l_)%met(:,:,2,ec) = stm(b)%mst(:,:,i,j,k)
+          else
+            mrcl(l_)%met(:,:,1,ec) = domain%blk(b)%m_f(:,:,i,j,k); mrcl(l_)%met(:,:,2,ec) = domain%blk(b)%m_f(:,:,i,j,k)
+          end if
           mrcl(l_)%wd(ec) = domain%blk(b)%yn(i,j,k)
           if ( i < n1 ) mrcl(l_)%pf(1,ec) = pos1( (i-1) + (j-1)*(n1-1) + (k-1)*(n1-1)*n2 + 1 )
           if ( i > 1  ) mrcl(l_)%pf(2,ec) = pos1( (i-2) + (j-1)*(n1-1) + (k-1)*(n1-1)*n2 + 1 )
@@ -1735,11 +1747,13 @@ contains
     use MOSE_Global_m,   only: gc, nprim
     use MOSE_Mod_MPI,    only: is_local_block
     use MOSE_Field_m,    only: field_block_index_params
+    use MOSE_Lib_Stencil_Metrics, only: stencil_vmet, smf1, smf2, smf3, smfo, stm   ! diffusive-metric = stencil
     implicit none
     type(MOSE_domain_type), intent(inout) :: domain
     integer, intent(in) :: l_, ntf
     integer :: b, d, n1, n2, n3, boff, pi, pj, nmax, nf(3), ncl, ni(3), nface, r, nifl, i
     integer :: cnt(7), ofs_f(3), ofs_c, ofs_i(3)
+    integer :: smfo_(3)   ! the chunk offsets of the block in the face-metric pools (0 without stencil)
     integer, allocatable :: cntb(:,:)   ! (7, nb): nf1 nf2 nf3 ncl ni1 ni2 ni3 of each local block
 
     ! scratch on the device: flags, positions, chunk sums, the three face->position tables of the current block
@@ -1826,13 +1840,13 @@ contains
     mrcl(l_)%n = ncl
     r = max(ncl, 1)
     allocate ( mrcl(l_)%c(r), mrcl(l_)%pf(6,r), mrcl(l_)%ijk(3,r), mrcl(l_)%bo(r), mrcl(l_)%pp(2,r), &
-               mrcl(l_)%vol(r), mrcl(l_)%met(3,3,r), mrcl(l_)%wd(r) )
+               mrcl(l_)%vol(r), mrcl(l_)%met(3,3,2,r), mrcl(l_)%wd(r) )
     !$acc enter data create(mrcl(l_)%c, mrcl(l_)%pf, mrcl(l_)%ijk, mrcl(l_)%bo, mrcl(l_)%pp, mrcl(l_)%vol, mrcl(l_)%met, &
     !$acc&                  mrcl(l_)%wd)
     if ( ncl == 0 ) then
       call ld_set_i ( mrcl(l_)%c, 1, 0 ); call ld_set_i ( mrcl(l_)%pf, 6, 0 ); call ld_set_i ( mrcl(l_)%ijk, 3, 1 )
       call ld_set_i ( mrcl(l_)%bo, 1, 0 ); call ld_set_i ( mrcl(l_)%pp, 2, 1 )
-      call ld_set_r ( mrcl(l_)%vol, 1, 1.0_R8 ); call ld_set_r ( mrcl(l_)%met, 9, 0.0_R8 ); call ld_set_r ( mrcl(l_)%wd, 1, 0.0_R8 )
+      call ld_set_r ( mrcl(l_)%vol, 1, 1.0_R8 ); call ld_set_r ( mrcl(l_)%met, 18, 0.0_R8 ); call ld_set_r ( mrcl(l_)%wd, 1, 0.0_R8 )
     end if
 
     ! 3. the entries: per block, flags -> prefix -> gather, faces then cells (their links read the face tables)
@@ -1841,6 +1855,8 @@ contains
       if (.not. is_local_block(b)) cycle
       n1 = domain%blk(b)%dim(1); n2 = domain%blk(b)%dim(2); n3 = domain%blk(b)%dim(3)
       call field_block_index_params ( b, boff, pi, pj )
+      smfo_ = 0
+      if ( stencil_vmet == 2 ) smfo_ = smfo(:,b)
       do d = 1, 3
         if ( d == 1 ) nface = (n1-1)*n2*n3
         if ( d == 2 ) nface = n1*(n2-1)*n3
@@ -1852,17 +1868,17 @@ contains
           call ld_gather_faces ( mrb(b)%lev, domain%blk(b)%dl_f, domain%blk(b)%fm1, 0, 1, 1, domain%blk(b)%m_f, domain%blk(b)%yn, &
                                  n1, n2, n3, d, boff, pi, pj, gc, ofs_f(d), ld_flg, ld_pos, ld_p1, nface, &
                                  mrfl(d,l_)%c, mrfl(d,l_)%sa, mrfl(d,l_)%sb, mrfl(d,l_)%sc, mrfl(d,l_)%dl, mrfl(d,l_)%fm, &
-                                 mrfl(d,l_)%mm, mrfl(d,l_)%yn, max(nf(d),1) )
+                                 mrfl(d,l_)%mm, mrfl(d,l_)%yn, max(nf(d),1), smf1, size(smf1,3), smfo_(1), stencil_vmet )
         else if ( d == 2 ) then
           call ld_gather_faces ( mrb(b)%lev, domain%blk(b)%dl_f, domain%blk(b)%fm2, 1, 0, 1, domain%blk(b)%m_f, domain%blk(b)%yn, &
                                  n1, n2, n3, d, boff, pi, pj, gc, ofs_f(d), ld_flg, ld_pos, ld_p2, nface, &
                                  mrfl(d,l_)%c, mrfl(d,l_)%sa, mrfl(d,l_)%sb, mrfl(d,l_)%sc, mrfl(d,l_)%dl, mrfl(d,l_)%fm, &
-                                 mrfl(d,l_)%mm, mrfl(d,l_)%yn, max(nf(d),1) )
+                                 mrfl(d,l_)%mm, mrfl(d,l_)%yn, max(nf(d),1), smf2, size(smf2,3), smfo_(2), stencil_vmet )
         else
           call ld_gather_faces ( mrb(b)%lev, domain%blk(b)%dl_f, domain%blk(b)%fm3, 1, 1, 0, domain%blk(b)%m_f, domain%blk(b)%yn, &
                                  n1, n2, n3, d, boff, pi, pj, gc, ofs_f(d), ld_flg, ld_pos, ld_p3, nface, &
                                  mrfl(d,l_)%c, mrfl(d,l_)%sa, mrfl(d,l_)%sb, mrfl(d,l_)%sc, mrfl(d,l_)%dl, mrfl(d,l_)%fm, &
-                                 mrfl(d,l_)%mm, mrfl(d,l_)%yn, max(nf(d),1) )
+                                 mrfl(d,l_)%mm, mrfl(d,l_)%yn, max(nf(d),1), smf3, size(smf3,3), smfo_(3), stencil_vmet )
         end if
         ! the interface faces of this direction: positions in the level's list
         if ( mrb(b)%ifl(d)%n > 0 .and. cntb(4+d, b) > 0 ) then
@@ -1885,10 +1901,17 @@ contains
       if ( cntb(4, b) > 0 ) then
         call ld_flag_cells ( mrb(b)%lev, n1, n2, n3, l_, ld_flg, n1*n2*n3 )
         call ld_scan ( ld_flg, ld_pos, n1*n2*n3, ld_csum, ld_coff, size(ld_csum), ld_ssum, size(ld_ssum) )
-        call ld_gather_cells ( mrb(b)%lev, domain%blk(b)%vol, domain%blk(b)%m_f, domain%blk(b)%yn, n1, n2, n3, boff, pi, pj, &
-                               gc, ofs_c, ld_flg, ld_pos, ld_p1, ld_p2, ld_p3, nmax, &
+        if ( stencil_vmet == 2 ) then   ! stencil: the cell metrics of the sources (velocity, turbulence variables)
+        call ld_gather_cells ( mrb(b)%lev, domain%blk(b)%vol, stm(b)%ms, stm(b)%mst, domain%blk(b)%yn, n1, n2, n3, boff, &
+                               pi, pj, gc, ofs_c, ld_flg, ld_pos, ld_p1, ld_p2, ld_p3, nmax, &
                                mrcl(l_)%c, mrcl(l_)%pf, mrcl(l_)%ijk, mrcl(l_)%bo, mrcl(l_)%pp, mrcl(l_)%vol, mrcl(l_)%met, &
                                mrcl(l_)%wd, max(ncl,1) )
+        else
+        call ld_gather_cells ( mrb(b)%lev, domain%blk(b)%vol, domain%blk(b)%m_f, domain%blk(b)%m_f, domain%blk(b)%yn, n1, n2, &
+                               n3, boff, pi, pj, gc, ofs_c, ld_flg, ld_pos, ld_p1, ld_p2, ld_p3, nmax, &
+                               mrcl(l_)%c, mrcl(l_)%pf, mrcl(l_)%ijk, mrcl(l_)%bo, mrcl(l_)%pp, mrcl(l_)%vol, mrcl(l_)%met, &
+                               mrcl(l_)%wd, max(ncl,1) )
+        end if
       end if
       ofs_c = ofs_c + cntb(4, b)
     end do
@@ -2160,9 +2183,11 @@ contains
   !> The entries of the faces of direction d flagged in this block, at ofs + pos + 1 of the level's list, and the block's
   !> face -> position table (0 where the face is not in the list).
   subroutine ld_gather_faces ( lev, dl_f, fmd, f1, f2, f3, m_f, yn, n1, n2, n3, d, boff, pi, pj, gc, ofs, flg, pos, ptab, nface, &
-                               c, sa, sb, sc, dl, fm, mm, ynl, nl )
+                               c, sa, sb, sc, dl, fm, mm, ynl, nl, smf, nsmf, ofm, vmet )
     implicit none
     integer,  intent(in)  :: n1, n2, n3, d, boff, pi, pj, gc, ofs, nface, nl, f1, f2, f3
+    integer,  intent(in)  :: nsmf, ofm, vmet   ! diffusive-metric = stencil (vmet = 2): the face-metric pool of direction d
+    real(R8), intent(in)  :: smf(3,3,nsmf)     ! ... (Lib_Stencil_Metrics smf<d>, the chunk of the block at ofm)
     integer,  intent(in)  :: lev(n1,n2,n3), flg(nface), pos(nface)
     real(R8), intent(in)  :: dl_f(3, 1-gc:n1+gc, 1-gc:n2+gc, 1-gc:n3+gc)
     real(R8), intent(in)  :: fmd(4, f1:n1, f2:n2, f3:n3)   ! fm1 (f1 = 0) / fm2 (f2 = 0) / fm3 (f3 = 0)
@@ -2170,13 +2195,13 @@ contains
     integer,  intent(out) :: ptab(nface)
     integer,  intent(out) :: c(nl), sa(nl), sb(nl), sc(nl)
     real(R8), intent(out) :: dl(4,nl), fm(4,nl), mm(3,3,2,nl), ynl(2,nl)
-    integer :: i, j, k, f, e, m1, m2, m3, di, dj, dk, a1, a2
+    integer :: i, j, k, f, e, m1, m2, m3, di, dj, dk, a1, a2, fs
     di = 0; dj = 0; dk = 0; m1 = n1; m2 = n2; m3 = n3
     if ( d == 1 ) then; di = 1; m1 = n1 - 1; end if
     if ( d == 2 ) then; dj = 1; m2 = n2 - 1; end if
     if ( d == 3 ) then; dk = 1; m3 = n3 - 1; end if
-    !$acc parallel loop collapse(3) gang vector async(ld_q) present(lev, dl_f, fmd, m_f, yn, flg, pos, ptab, c, sa, sb, sc, dl, fm, mm, ynl) &
-    !$acc&  private(f, e, a1, a2)
+    !$acc parallel loop collapse(3) gang vector async(ld_q) present(lev, dl_f, fmd, m_f, yn, flg, pos, ptab, c, sa, sb, sc, dl, fm, mm, ynl, &
+    !$acc&  smf) private(f, e, a1, a2, fs)
     do k = 1, m3
     do j = 1, m2
     do i = 1, m1
@@ -2196,12 +2221,28 @@ contains
           dl(1,e) = dl_f(3,i,j,k-1); dl(2,e) = dl_f(3,i,j,k); dl(3,e) = dl_f(3,i,j,k+1); dl(4,e) = dl_f(3,i,j,k+2)
         end if
         fm(1,e) = fmd(1,i,j,k); fm(2,e) = fmd(2,i,j,k); fm(3,e) = fmd(3,i,j,k); fm(4,e) = fmd(4,i,j,k)
+        if ( vmet == 2 ) then   ! stencil: the face metric as both metrics (the list kernel takes their mean, = it exactly)
+          if ( d == 1 ) then
+            fs = ofm + i + (n1+1)*((j-1) + n2*(k-1)) + 1
+          else if ( d == 2 ) then
+            fs = ofm + (i-1) + n1*(j + (n2+1)*(k-1)) + 1
+          else
+            fs = ofm + (i-1) + n1*((j-1) + n2*k) + 1
+          end if
+          do a2 = 1, 3
+            do a1 = 1, 3
+              mm(a1,a2,1,e) = smf(a1,a2,fs)
+              mm(a1,a2,2,e) = smf(a1,a2,fs)
+            end do
+          end do
+        else
         do a2 = 1, 3
           do a1 = 1, 3
             mm(a1,a2,1,e) = m_f(a1,a2,i,j,k)
             mm(a1,a2,2,e) = m_f(a1,a2,i+di,j+dj,k+dk)
           end do
         end do
+        end if
         ynl(1,e) = yn(i,j,k); ynl(2,e) = yn(i+di,j+dj,k+dk)
       else
         ptab(f) = 0
@@ -2226,17 +2267,18 @@ contains
   end subroutine ld_gather_ifl
 
   !> The cells of the level in this block at ofs + pos + 1, with the positions of their six faces from the face tables.
-  subroutine ld_gather_cells ( lev, vol, m_f, yn, n1, n2, n3, boff, pi, pj, gc, ofs, flg, pos, p1, p2, p3, nmax, &
+  subroutine ld_gather_cells ( lev, vol, m_f, mt_f, yn, n1, n2, n3, boff, pi, pj, gc, ofs, flg, pos, p1, p2, p3, nmax, &
                                c, pf, ijk, bo, pp, vl, met, wd, nl )
     implicit none
     integer,  intent(in)  :: n1, n2, n3, boff, pi, pj, gc, ofs, nmax, nl
     integer,  intent(in)  :: lev(n1,n2,n3), flg(n1*n2*n3), pos(n1*n2*n3), p1(nmax), p2(nmax), p3(nmax)
     real(R8), intent(in)  :: vol(1-gc:n1+gc,1-gc:n2+gc,1-gc:n3+gc), m_f(3,3,1-gc:n1+gc,1-gc:n2+gc,1-gc:n3+gc)
+    real(R8), intent(in)  :: mt_f(3,3,1-gc:n1+gc,1-gc:n2+gc,1-gc:n3+gc)   ! the metric of the turbulence variables
     real(R8), intent(in)  :: yn(1-gc:n1+gc,1-gc:n2+gc,1-gc:n3+gc)
     integer,  intent(out) :: c(nl), pf(6,nl), ijk(3,nl), bo(nl), pp(2,nl)
-    real(R8), intent(out) :: vl(nl), met(3,3,nl), wd(nl)
+    real(R8), intent(out) :: vl(nl), met(3,3,2,nl), wd(nl)
     integer :: i, j, k, f, e, a1, a2
-    !$acc parallel loop collapse(3) gang vector async(ld_q) present(lev, vol, m_f, yn, flg, pos, p1, p2, p3, c, pf, ijk, bo, pp, vl, met, wd) &
+    !$acc parallel loop collapse(3) gang vector async(ld_q) present(lev, vol, m_f, mt_f, yn, flg, pos, p1, p2, p3, c, pf, ijk, bo, pp, vl, met, wd) &
     !$acc&  private(f, e, a1, a2)
     do k = 1, n3
     do j = 1, n2
@@ -2249,7 +2291,8 @@ contains
         vl(e) = vol(i,j,k); wd(e) = yn(i,j,k)
         do a2 = 1, 3
           do a1 = 1, 3
-            met(a1,a2,e) = m_f(a1,a2,i,j,k)
+            met(a1,a2,1,e) = m_f(a1,a2,i,j,k)
+            met(a1,a2,2,e) = mt_f(a1,a2,i,j,k)
           end do
         end do
         pf(1,e) = 0; pf(2,e) = 0; pf(3,e) = 0; pf(4,e) = 0; pf(5,e) = 0; pf(6,e) = 0
