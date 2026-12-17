@@ -66,6 +66,11 @@ contains
 
       ! Negative turbulence variables after a stage, over the run (MOSE_open 1.0.0; collective, once)
       call Report_Negative_Turbulence ()
+      ! The gas entering through the 400 faces over the run (MOSE_open 1.0.0 Report_400_Entering; collective, once)
+      block
+        use MOSE_Mod_BC, only: Report_400_Entering
+        call Report_400_Entering ()
+      end block
 
       if (mpi_is_root) then
         ! Residual history

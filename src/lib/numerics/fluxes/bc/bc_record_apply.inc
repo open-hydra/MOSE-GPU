@@ -7,11 +7,24 @@
                           ! through the connection twins identically); 667 = MOSE_open 410, the ghost of the
                           ! file (Ghost_Q2D_Layers/_Edges) and the Riemann flux of the connection, as MOSE_open
             ! mr-conn-fast (Lib_BC conn_fast_dev): 2 lean (default), 1 the face state once, 0 as before -- the same operations
+            ! one flux per 101/201 face (MOSE_open 1.0.0 Connection_Fluxes): the record that does not own the face
+            ! (bc_conn(1) = 0) takes the shock sensor of the owner's cell, read in P_flat at the partner cell with the partner
+            ! block's row and plane lengths (bc_conn(2:4), Setup_Conn_Partner): the inputs and the order of the owner, so the
+            ! two records of the face give one flux. The owner, 666 and 667 keep the sensor of their own cell (as MOSE_open)
+            usep_ = 0; betap_ = beta_
+            if ( bc_typ(idx) == 1 .and. ( sd_dev > 0 .or. SD_space_order ) ) then
+              if ( bc_conn(1,idx) == 0 .and. bc_conn(2,idx) > 0 ) then
+                c0p_ = bc_conn(2,idx); s1_ = bc_conn(3,idx); s2_ = bc_conn(4,idx)
+                betap_ = SD_beta ( max(sd_dev,1), w(c0p_,np), w(c0p_-1,np), w(c0p_+1,np), w(c0p_-s1_,np), w(c0p_+s1_,np), &
+                                   w(c0p_-s2_,np), w(c0p_+s2_,np) )
+                usep_ = 1
+              end if
+            end if
             if (conn_fast_dev == 2) then
-              call BC_Connection_Eul_lean ( PWARG, r, beta_, dlc4_, nb1_, nb2_, nb3_, &
+              call BC_Connection_Eul_lean ( PWARG, r, betap_, usep_, dlc4_, nb1_, nb2_, nb3_, &
                                             Im, Jm, Km, Fm, normal, area )
             else
-              call BC_Connection_Eul ( PWARG, r, beta_, dlc4_, nb1_, nb2_, nb3_, &
+              call BC_Connection_Eul ( PWARG, r, betap_, usep_, dlc4_, nb1_, nb2_, nb3_, &
                                            Im, Jm, Km, Fm, normal, area )
             end if
             ! 667 (MOSE_open 410): no viscous flux, as MOSE_open (Mod_BC_Fluxes: only BC_Connection_Eul)
@@ -81,7 +94,8 @@
               call BC_Symmetry_Eul ( PWARG, r, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, &
                                          normal, area, Bound_Dl, Int_Dl )
           case (11)  ! extrapolation
-            call BC_Extrapolation ( PWARG, r, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area )
+            call BC_Extrapolation ( PWARG, r, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, normal, area, x400_ )
+            if ( bc_s400(idx) > 0 ) bc_x400(bc_s400(idx)) = x400_   ! the gas entering (MOSE_open Note_400_Entering)
           case (1001) ! manifold mean connection: mass-flux inflow (mach=-10) with the
                       ! per-substage (T0, g, pstat) scalars written into bc_t0/bc_p0/bc_pamb
                       ! by BC_Manifold_Update; static params preset in Setup_BC_Device.

@@ -389,7 +389,8 @@ contains
     ! Local
     integer  :: h
     real(R8) :: det, A(3,3), cofactor(3,3)
-    real(R8) :: vx(8), vy(8), vz(8)
+    real(R8) :: r(3,8), ea(3,3), v
+    real(R8), volatile :: rv(3,8)   ! the nodes relative to N1, rounded once as written (the volume, below)
 
     ! Compute average cell dimension. A is M^-1, inverse of metric tensor.
     ! M1 = [ xcs, ycs, zcs ; xet, yet, zet ; xzi, yzi, zzi ].
@@ -446,73 +447,64 @@ contains
       dl % c(h) = sqrt( A(h,1)**2 + A(h,2)**2 + A(h,3)**2 )
     enddo
 
-    ! Cell volume computation
-    vx(1) = N1%c(1)
-    vy(1) = N1%c(2)
-    vz(1) = N1%c(3)
+    ! Cell volume (the volume of MOSE_open 1.0.0, Lib_Metrics.f90:546-579 and 654 there).
+    ! Not the sum of 5 tetrahedra of the nodes, which on a cell with twisted (non-planar) faces is not the volume bounded by
+    ! the bilinear faces (up to +-13 % off on the random cells of ViscousOpenPatch). As MOSE_open 1.0.0: the integral of
+    ! det J of the trilinear map of the nodes, whose faces are the bilinear faces of Compute_Norm_Area, shared with the
+    ! cells next door:
+    !   V = 1/6 sum_d e_d . (S_d- + S_d+),
+    ! e_d the mean edge of direction d and S_d-, S_d+ the area vectors, (diagonal x diagonal)/2, of the two faces of
+    ! direction d, both along +d. Exact on every cell, twisted faces included; the volumes of the cells sum to the volume
+    ! enclosed by the boundary faces. Signed (negative on a left-handed cell), stored in absolute value.
+    ! Only differences of nodes enter; the nodes relative to N1 go through a VOLATILE array so that a compiler that may
+    ! reassociate floating point does not rewrite a difference of differences (as MOSE_open 1.0.0).
+    rv(:,1) = 0d0
+    rv(:,2) = N2 % c - N1 % c
+    rv(:,3) = N3 % c - N1 % c
+    rv(:,4) = N4 % c - N1 % c
+    rv(:,5) = N5 % c - N1 % c
+    rv(:,6) = N6 % c - N1 % c
+    rv(:,7) = N7 % c - N1 % c
+    rv(:,8) = N8 % c - N1 % c
+    r = rv
+    ea(:,1) = 0.25d0 * ( r(:,5) + ( r(:,6) - r(:,2) ) + ( r(:,7) - r(:,3) ) + ( r(:,8) - r(:,4) ) )
+    ea(:,2) = 0.25d0 * ( r(:,3) + ( r(:,4) - r(:,2) ) + ( r(:,7) - r(:,5) ) + ( r(:,8) - r(:,6) ) )
+    ea(:,3) = 0.25d0 * ( r(:,2) + ( r(:,4) - r(:,3) ) + ( r(:,6) - r(:,5) ) + ( r(:,8) - r(:,7) ) )
+    ! The faces, corners in the cyclic order that turns about +d: i N1 N3 N4 N2 and N5 N7 N8 N6, j N1 N2 N6 N5 and
+    ! N3 N4 N8 N7, k N1 N5 N7 N3 and N2 N6 N8 N4; twice their area vectors are (3rd - 1st) x (4th - 2nd)
+    v =     dot_product ( ea(:,1), Cross3_V ( r(:,4), r(:,2) - r(:,3) ) + Cross3_V ( r(:,8) - r(:,5), r(:,6) - r(:,7) ) )
+    v = v + dot_product ( ea(:,2), Cross3_V ( r(:,6), r(:,5) - r(:,2) ) + Cross3_V ( r(:,8) - r(:,3), r(:,7) - r(:,4) ) )
+    v = v + dot_product ( ea(:,3), Cross3_V ( r(:,7), r(:,3) - r(:,5) ) + Cross3_V ( r(:,8) - r(:,2), r(:,4) - r(:,6) ) )
+    v = v / 12d0
+    vol = abs ( v )
 
-    vx(2) = N5%c(1)
-    vy(2) = N5%c(2)
-    vz(2) = N5%c(3)
-
-    vx(3) = N3%c(1)
-    vy(3) = N3%c(2)
-    vz(3) = N3%c(3)
-
-    vx(4) = N7%c(1)
-    vy(4) = N7%c(2)
-    vz(4) = N7%c(3)
-  
-    vx(5) = N2%c(1)
-    vy(5) = N2%c(2)
-    vz(5) = N2%c(3)
-
-    vx(6) = N6%c(1)
-    vy(6) = N6%c(2)
-    vz(6) = N6%c(3)
-
-    vx(7) = N4%c(1)
-    vy(7) = N4%c(2)
-    vz(7) = N4%c(3)
-  
-    vx(8) = N8%c(1)
-    vy(8) = N8%c(2)
-    vz(8) = N8%c(3)
-  
-    vol = tvol(vx,vy,vz,1,2,3,5) + tvol(vx,vy,vz,2,4,3,8) &
-        + tvol(vx,vy,vz,5,8,6,2) + tvol(vx,vy,vz,5,7,8,3) &
-        + tvol(vx,vy,vz,5,8,2,3)
-  
     if( vol <= 0d0 ) then
       write(*,*) 'Negative volume'
       stop
     endif
-  
+
 
     contains
-  
-      pure function tvol(vx, vy, vz, i1, i2, i3, i4) result(volume)
+
+      pure function Cross3_V ( a, b ) result ( c )
         implicit none
-        real(R8), intent(in) :: vx(8), vy(8), vz(8)
-        integer, intent(in)  :: i1, i2, i3, i4
-        real(R8)             :: volume
-  
-        volume = abs(((vx(i2)-vx(i1))* &
-          ((vy(i3)-vy(i1))*(vz(i4)-vz(i1))-(vy(i4)-vy(i1))*(vz(i3)-vz(i1)))+ &
-                                  (vy(i2)-vy(i1))* &
-          ((vx(i4)-vx(i1))*(vz(i3)-vz(i1))-(vx(i3)-vx(i1))*(vz(i4)-vz(i1)))+ &
-                                  (vz(i2)-vz(i1))* &
-          ((vx(i3)-vx(i1))*(vy(i4)-vy(i1))-(vx(i4)-vx(i1))*(vy(i3)-vy(i1)))) &
-          /6.d0)
-  
-      end function tvol
-  
+        real(R8), intent(in) :: a(3), b(3)
+        real(R8)             :: c(3)
+        c(1) = a(2) * b(3) - a(3) * b(2)
+        c(2) = a(3) * b(1) - a(1) * b(3)
+        c(3) = a(1) * b(2) - a(2) * b(1)
+      end function Cross3_V
+
   end subroutine Compute_Metric_Tensor
 
   
+  !> Wall distance of the cells. With yn_exact (MOSE_Lib_Wall_Distance, default .true.) the exact distance of MOSE_open 1.0.0:
+  !> the minimum distance to the wall surface (bilinear faces), with the periodic images of the wall (Compute_Yn_Exact).
+  !> Otherwise the distance to the nearest wall-face centre, without images (below).
   subroutine Compute_Yn ( blk, bc, nb, nbound )
     use MOSE_Mod_MPI, only: is_local_block
     use MOSE_Lib_KDTree, only: kdtree_t, kdtree_build, kdtree_free
+    use MOSE_Lib_Wall_Distance, only: Compute_Yn_Exact, yn_exact
 
     implicit none
     integer, intent(in)                                  :: nb, nbound
@@ -533,6 +525,10 @@ contains
     logical, parameter  :: DEBUG_KDTREE = .false.
     real(R8), parameter :: KDTREE_TOL   = 1.0e-10_R8
 
+    if ( yn_exact ) then
+      call Compute_Yn_Exact ( blk, bc, nb, nbound, delthe )
+      return
+    end if
 
     nwall=0
     

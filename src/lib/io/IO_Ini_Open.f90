@@ -51,7 +51,29 @@ contains
     integer :: i, nsc_file, ios, lev
     real(R8) :: x
 
-    call fini%load(filename='input.ini')
+    ! input.ini read here as one text and handed to FiNeR as a source, as MOSE_open 1.0.0 does (Read_Ini: read_file, then
+    ! fini%load(source=...)). A last line without a new line is kept: with fini%load(filename=...) the formatted read of the
+    ! nvfortran build dropped it in silence
+    block
+      integer :: u_, sz_, ios_
+      character(len=:), allocatable :: txt_
+      ios_ = 1
+      open ( newunit=u_, file='input.ini', access='stream', form='unformatted', status='old', action='read', iostat=ios_ )
+      if ( ios_ == 0 ) then
+        inquire ( unit=u_, size=sz_ )
+        allocate ( character(len=max(sz_,0)) :: txt_ )
+        if ( sz_ > 0 ) read ( u_, iostat=ios_ ) txt_
+        close ( u_ )
+      end if
+      if ( ios_ == 0 .and. allocated(txt_) ) then
+        if ( len(txt_) > 0 ) then
+          if ( txt_(len(txt_):len(txt_)) /= new_line('a') ) txt_ = txt_//new_line('a')
+        end if
+        call fini%load(source=txt_)
+      else
+        call fini%load(filename='input.ini')   ! the reader reports what it can
+      end if
+    end block
     open_force_frozen = .false.
     nput = 0; nwarn = 0
 

@@ -1,5 +1,6 @@
 module MOSE_Mod_BC
   use MOSE_Lib_Multirate_Base, only: mr_bl_type
+  use iso_fortran_env, only: R8 => real64
 
   implicit none
 
@@ -8,6 +9,16 @@ module MOSE_Mod_BC
   ! launches (BC_Fluxes_blk), 1 = the lists (BC_Fluxes_list). bla_nb / bla_nbound: the domain the lists were built for.
   type(mr_bl_type), allocatable, save :: bla(:)
   integer, save :: bc_list_mode = -1, bla_nb = -1, bla_nbound = -1
+
+  ! The lines of the gas entering through the 400 faces, as MOSE_open 1.0.0 (Lib_BC_Fluxes_Extrapolation.f90 of MOSE_open:
+  ! Note_400_Entering, Report_400_Entering_Lines, Report_400_Entering): n400_slots type-11 records, slot -> block and face
+  ! (b400_slot, f400_slot); per block face the evaluations of a stage above 10 times the largest -w1/a1 of its last line
+  ! (n_400_line, their largest w_400_line), that last largest x_400_line; the counts of the end line.
+  integer,  save :: n400_slots = -1
+  integer,  allocatable, save :: b400_slot(:), f400_slot(:), n_400_line(:,:)
+  real(R8), allocatable, save :: w_400_line(:,:), x_400_line(:,:)
+  integer(8), save :: n_400_entering = 0
+  real(R8),   save :: w_400_entering = 0d0
 
 ! PWARG threads either (w, ncw, boff, pi, pj) or (P) through the
 ! BC dispatch kernel's SIGNATURE and its per-entry BC_*_dev CALL sites identically
@@ -441,6 +452,188 @@ contains
   end subroutine Setup_BC_Device
 
 
+  !> One flux per connection face, as MOSE_open 1.0.0 (Pair_Connections and Connection_Fluxes of IO_BC.f90 / Mod_BC_Fluxes.f90):
+  !> there the record that owns a 101/201 face computes its flux with the shock sensor of its own cell and gives it, with the
+  !> opposite sign, to the record of the other cell. Here each record still computes the flux (the two evaluations of a face
+  !> are symmetric: the stencil runs from the low to the high index across the face on both sides), but the record that does
+  !> not own the face takes the shock sensor of the owner's cell, so that the two records give one flux. For every sorted
+  !> type-1 record: bc_conn(1) = 1 if it owns the face (the CPU rule: an even face against an odd one owns it, an odd face
+  !> against an even one does not, otherwise the smaller key (b, f, k, j, i)); when the partner block is on this rank,
+  !> bc_conn(2) = the flat index in P_flat of the partner cell, bc_conn(3:4) = the row and plane lengths of that block
+  !> (the six face neighbours of the cell read there as the owner reads them). A partner on another rank: bc_conn(2) = 0, the
+  !> record keeps the sensor of its own cell, and with a shock sensor the run says so at set-up (not yet conservative there).
+  !> Needs the field arena (field_block_index_params): called by Setup_Device_Residency.
+  subroutine Setup_Conn_Partner ( domain )
+    use MOSE_Types_m
+    use MOSE_Global_m,           only: gc
+    use MOSE_Mod_MPI,            only: is_local_block, mpi_is_root
+    use MOSE_Field_m,            only: field_block_index_params
+    use MOSE_Lib_Shock_Detector, only: sd_dev
+    use MOSE_Lib_Limiters,       only: SD_space_order
+    implicit none
+    type(MOSE_domain_type), intent(inout) :: domain
+    ! Local
+    integer :: i, s, nbnd, boffp, pip, pjp, nrem
+    logical :: own
+
+    if ( allocated(domain % bc_conn) ) return
+    nbnd = domain % nbound
+    allocate ( domain % bc_conn(4, max(nbnd,1)) )
+    domain % bc_conn = 0
+    nrem = 0
+    do i = 1, nbnd
+      s = i
+      if ( allocated(domain % bc_perm) ) s = domain % bc_perm(i)
+      if ( domain % bc(s) % type /= 1 ) cycle
+      associate ( r => domain % bc(s) )
+        if ( mod(r % f, 2) == 0 .and. mod(r % fs, 2) == 1 ) then
+          own = .true.
+        else if ( mod(r % f, 2) == 1 .and. mod(r % fs, 2) == 0 ) then
+          own = .false.
+        else
+          own = key_less ( [ r % b, r % f, r % k, r % j, r % i ], [ r % bs, r % fs, r % ks, r % js, r % is ] )
+        end if
+        if ( own ) domain % bc_conn(1,i) = 1
+        if ( is_local_block(r % bs) ) then
+          call field_block_index_params ( r % bs, boffp, pip, pjp )
+          domain % bc_conn(2,i) = boffp + (r % is + gc - 1) + (r % js + gc - 1)*pip + (r % ks + gc - 1)*pip*pjp + 1
+          domain % bc_conn(3,i) = pip
+          domain % bc_conn(4,i) = pip*pjp
+        else if ( .not. own ) then
+          nrem = nrem + 1
+        end if
+      end associate
+    end do
+    if ( nrem > 0 .and. ( sd_dev > 0 .or. SD_space_order ) .and. mpi_is_root ) then
+      write(*,'(A,I0,A)') ' [WARNING] connection faces with the shock sensor: ', nrem, ' records have the cell that owns the '// &
+        'face on another rank and keep the sensor of their own cell: the flux of those faces is not one flux (not conservative '// &
+        'there). Put the two blocks of each connection on one rank (INPUT/block_owner.txt) to have one flux.'
+    end if
+    !$acc enter data copyin(domain % bc_conn)
+
+  contains
+
+    pure logical function key_less ( k1, k2 )
+      integer, intent(in) :: k1(5), k2(5)
+      integer :: n
+      key_less = .false.
+      do n = 1, 5
+        if ( k1(n) /= k2(n) ) then
+          key_less = k1(n) < k2(n)
+          return
+        end if
+      end do
+    end function key_less
+
+  end subroutine Setup_Conn_Partner
+
+
+  !> The record of the lines of the gas entering through the 400 faces (MOSE_open 1.0.0 Setup_400_Entering):
+  !> a slot of bc_x400 for every type-11 record (bc_s400 per sorted record, 0 for
+  !> the other types), its block and face, the counts of the lines and of the end line at zero. bc_x400 is written by the
+  !> boundary kernels (bc_record_apply.inc, BC_Extrapolation) at every evaluation of the face and read by Report_400_Stage.
+  !> The 400 faces of the MOSE_open dialect only (the GPU dialect: no slot, no line, no host copy).
+  subroutine Setup_400_Report ( domain )
+    use MOSE_Types_m
+    implicit none
+    type(MOSE_domain_type), intent(inout) :: domain
+    integer :: i, s, n, nbnd
+    nbnd = domain % nbound
+    allocate ( domain % bc_s400(max(nbnd,1)) )
+    domain % bc_s400 = 0
+    n = 0
+    do i = 1, nbnd
+      s = i
+      if ( allocated(domain % bc_perm) ) s = domain % bc_perm(i)
+      ! the 400 faces of the MOSE_open dialect only (open_type 400): the GPU dialect keeps its output as it is
+      if ( domain % bc(s) % type == 11 .and. domain % bc(s) % open_type == 400 ) then
+        n = n + 1
+        domain % bc_s400(i) = n
+      end if
+    end do
+    allocate ( domain % bc_x400(max(n,1)) )
+    domain % bc_x400 = 0d0
+    if ( allocated(b400_slot) ) deallocate ( b400_slot, f400_slot, n_400_line, w_400_line, x_400_line )
+    allocate ( b400_slot(max(n,1)), f400_slot(max(n,1)) )
+    b400_slot = 0; f400_slot = 0
+    do i = 1, nbnd
+      if ( domain % bc_s400(i) == 0 ) cycle
+      s = i
+      if ( allocated(domain % bc_perm) ) s = domain % bc_perm(i)
+      b400_slot(domain % bc_s400(i)) = domain % bc(s) % b
+      f400_slot(domain % bc_s400(i)) = domain % bc(s) % f
+    end do
+    allocate ( n_400_line(6, domain % nb), w_400_line(6, domain % nb), x_400_line(6, domain % nb) )
+    n_400_line = 0; w_400_line = 0d0; x_400_line = 0d0
+    n_400_entering = 0; w_400_entering = 0d0
+    n400_slots = n
+    !$acc enter data copyin(domain % bc_s400, domain % bc_x400)
+  end subroutine Setup_400_Report
+
+
+  !> MOSE_open 1.0.0 Note_400_Entering and Report_400_Entering_Lines, after the boundary fluxes of a stage of the explicit step:
+  !> the evaluations of the 400 faces where the gas of the boundary cell moved into the domain (-w1/a1 > 0 in bc_x400) are
+  !> counted for the end line; one line for each 400 boundary (the 400 faces of face f of block b) with evaluations above 10
+  !> times the largest -w1/a1 of its last line (all of them at its first line): the block, the face, the iteration, those
+  !> faces and their largest -w1/a1, which becomes that of its last line. Written before the update of the cells, so that a
+  !> run that then stops on an error has it in its output. The rank of the block writes its lines. Only with 400 faces.
+  subroutine Report_400_Stage ( domain )
+    use MOSE_Types_m
+    use iso_fortran_env, only: output_unit
+    implicit none
+    type(MOSE_domain_type), intent(inout) :: domain
+    integer  :: s, b, f
+    real(R8) :: x
+    character(len=:), allocatable :: faces
+    if ( n400_slots <= 0 ) return
+    !$omp single
+    !$acc wait
+    !$acc update host(domain % bc_x400)
+    do s = 1, n400_slots
+      x = domain % bc_x400(s)
+      if ( .not. x > 0d0 ) cycle
+      b = b400_slot(s); f = f400_slot(s)
+      n_400_entering = n_400_entering + 1
+      w_400_entering = max ( w_400_entering, x )
+      if ( x > 10d0 * x_400_line(f,b) ) then
+        n_400_line(f,b) = n_400_line(f,b) + 1
+        w_400_line(f,b) = max ( w_400_line(f,b), x )
+      end if
+    end do
+    do b = 1, domain % nb
+      do f = 1, 6
+        if ( n_400_line(f,b) == 0 ) cycle
+        if ( x_400_line(f,b) > 0d0 ) then
+          faces = ', faces with |w|/a above 10 times its last line: '
+        else
+          faces = ', faces: '
+        end if
+        write(*,'(A,I0,A,I0,A,I0,A,I0,A,ES12.5)') ' 400 boundary of block ', b, ', face ', f, &
+          ', gas entering at iteration ', domain % iter, faces, n_400_line(f,b), ', largest |w|/a: ', w_400_line(f,b)
+        x_400_line(f,b) = w_400_line(f,b)
+        n_400_line(f,b) = 0
+        w_400_line(f,b) = 0d0
+      end do
+    end do
+    flush ( output_unit )
+    !$omp end single
+  end subroutine Report_400_Stage
+
+
+  !> MOSE_open 1.0.0 Report_400_Entering: one line at the end of a run in which the gas entered through 400 faces, the flux
+  !> evaluations where it entered (every stage and rank) and their largest -w1/a1. Collective (every rank calls it).
+  subroutine Report_400_Entering ( )
+    use MOSE_Mod_MPI, only: mpi_is_root, mpi_allreduce_sum_r8_array, mpi_allreduce_min_r8
+    implicit none
+    real(R8) :: n(1), m
+    n(1) = real(n_400_entering, R8)
+    call mpi_allreduce_sum_r8_array ( n, 1 )
+    call mpi_allreduce_min_r8 ( -w_400_entering, m )
+    if ( mpi_is_root .and. n(1) > 0d0 ) write(*,'(A,I0,A,ES12.5)') ' 400 faces with gas entering, flux evaluations: ', &
+                                                                   nint(n(1), 8), ', largest |w|/a: ', -m
+  end subroutine Report_400_Entering
+
+
 
 
   !----------------------------------------------------------------------------
@@ -831,6 +1024,8 @@ contains
     ! between there and here (flux only writes r), so NO pack here. boff/pi/pj are host
     ! scalars fetched per block; ncw = ncell_total.
     if (.not. field_is_allocated()) call field_alloc(domain)
+    if (.not. allocated(domain % bc_conn)) call Setup_Conn_Partner ( domain )   ! (Setup_Device_Residency builds it first)
+    if (.not. allocated(domain % bc_s400)) call Setup_400_Report ( domain )
     if (.not. allocated(lst0)) then
       allocate ( lst0(1) ); lst0 = 0
       !$acc enter data copyin(lst0)
@@ -864,6 +1059,7 @@ contains
       if ( bc_list_mode < 0 ) call bc_list_setup ( domain )
       if ( bc_list_mode == 1 .and. domain % nb == bla_nb .and. domain % nbound == bla_nbound ) then
         call bc_lists ( bla )
+        call Report_400_Stage ( domain )   ! the lines of the gas entering through the 400 faces at this stage
         return
       end if
     end if
@@ -891,7 +1087,8 @@ contains
                                domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
                                domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
                                domain % bc_tw, domain % bc_pg, delthe_l, qarg, &
-                               mrb(b)%bcl, size(mrb(b)%bcl), mrb(b)%bcn(:,obj_mr%lcur), mrb(b)%bco(:,obj_mr%lcur), .true., bc_mfs, bc_wdts, size(bc_mfs,3), bc_igs, bc_mgs, size(bc_mgs,4) )
+                               mrb(b)%bcl, size(mrb(b)%bcl), mrb(b)%bcn(:,obj_mr%lcur), mrb(b)%bco(:,obj_mr%lcur), .true., bc_mfs, bc_wdts, size(bc_mfs,3), bc_igs, bc_mgs, size(bc_mgs,4), domain % bc_conn, &
+                               domain % bc_s400, domain % bc_x400, size(domain % bc_x400) )
       else
       call BC_Fluxes_blk ( PWPASS,   domain % blk(b) % r,   &
                                domain % blk(b) % fm1, domain % blk(b) % fm2, &
@@ -905,11 +1102,14 @@ contains
                                domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
                                domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
                                domain % bc_tw, domain % bc_pg, delthe_l, qarg, &
-                               lst0, 1, nz6, nz6, .false., bc_mfs, bc_wdts, size(bc_mfs,3), bc_igs, bc_mgs, size(bc_mgs,4) )
+                               lst0, 1, nz6, nz6, .false., bc_mfs, bc_wdts, size(bc_mfs,3), bc_igs, bc_mgs, size(bc_mgs,4), domain % bc_conn, &
+                               domain % bc_s400, domain % bc_x400, size(domain % bc_x400) )
       end if
     end do
     ! Drain every per-block BC queue before downstream stages (Newstate/chemistry) read r/R_flat.
     !$acc wait
+    ! the lines of the gas entering through the 400 faces at this stage (the explicit step only)
+    if ( .not. mr_stage_on() ) call Report_400_Stage ( domain )
 
   contains
 
@@ -933,7 +1133,8 @@ contains
                               domain % nbound, domain % bc_mach, domain % bc_t0, domain % bc_p0, &
                               domain % bc_relfac, domain % bc_alpha, domain % bc_beta, &
                               domain % bc_pamb, domain % bc_ci, domain % bc_rans, domain % bc_tvec, &
-                              domain % bc_tw, domain % bc_pg, delthe_l, bc_mgs, size(bc_mgs,4) )
+                              domain % bc_tw, domain % bc_pg, delthe_l, bc_mgs, size(bc_mgs,4), domain % bc_conn, &
+                              domain % bc_s400, domain % bc_x400, size(domain % bc_x400) )
       end do
       if ( .not. mr_q_async() ) then   ! mr-async: the downstream kernels follow on the same queue
         !$acc wait
@@ -1005,9 +1206,11 @@ contains
                                  bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, nbf6, off, &
                                  bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, &
                                  bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, qb, lst, nlst, lcnt, loff, uselist, &
-                                 bc_mfs, bc_wdts, nmfs, bc_igs, bc_mgs, nmgs )
+                                 bc_mfs, bc_wdts, nmfs, bc_igs, bc_mgs, nmgs, bc_conn, bc_s400, bc_x400, nx400 )
     use iso_fortran_env, only: R8 => real64
-    use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw
+    use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw, np
+    use MOSE_Lib_Shock_Detector, only: sd_dev, SD_beta   ! one flux per connection face: the owner's sensor (bc_record_apply.inc)
+    use MOSE_Lib_Limiters,       only: SD_space_order
     use MOSE_Lib_BC,   only: BC_Symmetry_Eul, BC_Symmetry_Visc, BC_Extrapolation, &
                              BC_Inflow_Outflow, BC_Outlet, BC_Inflow_Nozzle, BC_Connection_Eul, &
                              BC_Connection_Visc, BC_Connection_Visc_fast, BC_Connection_Eul_lean, BC_Connection_Visc_lean, &
@@ -1044,6 +1247,9 @@ contains
     integer,  intent(in)    :: nmgs
     integer,  intent(in)    :: bc_igs(nmfs)          ! ... the column of the group metrics of a mixed record face (0 none)
     real(R8), intent(in)    :: bc_mgs(3, 3, 4, nmgs) ! ... and the group metrics
+    integer,  intent(in)    :: bc_conn(4, nbnd)      ! one flux per connection face (Setup_Conn_Partner)
+    integer,  intent(in)    :: nx400, bc_s400(nbnd)  ! the gas entering through the 400 faces (Setup_400_Report)
+    real(R8), intent(inout) :: bc_x400(nx400)
     real(R8), intent(in)    :: delthe   ! wedge angle (firstprivate scalar, type-2)
     integer,  intent(in)    :: nlst, lst(nlst)        ! multirate stage: the records of the stage's level (Lib_Multirate_Base bcl)
     integer,  intent(in)    :: lcnt(6), loff(6)       ! ... per launch g: lst(loff(g)+1 : loff(g)+lcnt(g))
@@ -1056,6 +1262,8 @@ contains
     real(R8) :: Mrec_(3,3), Mgho_(3,3), ynrec_, yngho_, beta_   ! 5r-c: handed to the shared apply
     real(R8) :: wdt_(2)   ! diffusive-metric = stencil: the 302 wall-temperature differences along the wall (0 otherwise)
     integer  :: igr_      ! ... the column of the group metrics of a mixed record face (0 otherwise)
+    integer  :: usep_, c0p_, s1_, s2_   ! one flux per connection face: the owner's sensor read at the partner cell
+    real(R8) :: betap_, x400_
     ! Dims as scalars -- a dummy array referenced inside the acc region
     ! is implicitly copy()d per launch (upload+download+sync); scalars ride the
     ! launch parameters for free.
@@ -1078,10 +1286,10 @@ contains
       if ( nl_ == 0 ) cycle
       !$acc parallel loop gang vector BCASYNC present(w, wr, ur, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, lst, &
       !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
-      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, bc_mfs, bc_wdts, bc_igs, bc_mgs) &
+      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, bc_mfs, bc_wdts, bc_igs, bc_mgs, bc_conn, bc_s400, bc_x400) &
       !$acc&   private(idx, Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik, ierr, &
       !$acc&           normal, area, Bound_Dl, Int_Dl, Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_, dlc4_, &
-      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_, wdt_, igr_)
+      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_, wdt_, igr_, usep_, c0p_, s1_, s2_, betap_, x400_)
       do e = 1, nl_
         idx = lst(ol_ + e)
 #include "bc_record_body.inc"
@@ -1089,10 +1297,10 @@ contains
       else
       !$acc parallel loop gang vector BCASYNC present(w, wr, ur, r, fm1, fm2, fm3, dl_f, m_f, yn, beta, &
       !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
-      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, bc_mfs, bc_wdts, bc_igs, bc_mgs) &
+      !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, bc_mfs, bc_wdts, bc_igs, bc_mgs, bc_conn, bc_s400, bc_x400) &
       !$acc&   private(Im, Jm, Km, Fm, dir, modfm, gstep, Fi, Fj, Fk, Ii, Ij, Ik, ierr, &
       !$acc&           normal, area, Bound_Dl, Int_Dl, Ig_, Jg_, Kg_, o1_, o2_, o3_, o4_, dlc4_, &
-      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_, wdt_, igr_)
+      !$acc&           Mrec_, Mgho_, ynrec_, yngho_, beta_, wdt_, igr_, usep_, c0p_, s1_, s2_, betap_, x400_)
       do idx = lo, hi
 #include "bc_record_body.inc"
       end do
@@ -1109,10 +1317,13 @@ contains
   subroutine BC_Fluxes_list ( w, wr, ncw, nrw, ur, nur, r, nr, rec, rb, gn, gdl, gm, gy, ne, &
                               bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, nbnd, &
                               bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, &
-                              bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, bc_mgs, nmgs )
+                              bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, delthe, bc_mgs, nmgs, bc_conn, &
+                              bc_s400, bc_x400, nx400 )
     use MOSE_Lib_Multirate_Base, only: mr_q
     use iso_fortran_env, only: R8 => real64
-    use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw
+    use MOSE_Global_m, only: gc, VISC, nprim, nsc, nrans, nu, nv, nw, np
+    use MOSE_Lib_Shock_Detector, only: sd_dev, SD_beta   ! one flux per connection face (bc_record_apply.inc)
+    use MOSE_Lib_Limiters,       only: SD_space_order
     use MOSE_Lib_BC,   only: BC_Symmetry_Eul, BC_Symmetry_Visc, BC_Extrapolation, &
                              BC_Inflow_Outflow, BC_Outlet, BC_Inflow_Nozzle, BC_Connection_Eul, &
                              BC_Connection_Visc, BC_Connection_Visc_fast, BC_Connection_Eul_lean, BC_Connection_Visc_lean, &
@@ -1139,14 +1350,20 @@ contains
     real(R8), intent(in)    :: delthe
     integer,  intent(in)    :: nmgs
     real(R8), intent(in)    :: bc_mgs(3, 3, 4, nmgs)   ! the group metrics of the stencil (mixed record faces, igr_ > 0)
+    integer,  intent(in)    :: bc_conn(4, nbnd)        ! one flux per connection face (Setup_Conn_Partner)
+    integer,  intent(in)    :: nx400, bc_s400(nbnd)    ! the gas entering through the 400 faces (Setup_400_Report)
+    real(R8), intent(inout) :: bc_x400(nx400)
+    integer  :: usep_, c0p_, s1_, s2_
+    real(R8) :: betap_, x400_
     integer  :: e, idx, b, boff, pi, pj, wroff, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, ierr, igr_
     real(R8) :: normal(3), area, Bound_Dl, Int_Dl, dlc4_(4)
     real(R8) :: Mrec_(3,3), Mgho_(3,3), ynrec_, yngho_, beta_, wdt_(2)
     !$acc parallel loop gang vector async(mr_q) present(w, wr, ur, r, rec, rb, gn, gdl, gm, gy, dboff, dpi, dpj, mr_dn, &
     !$acc&   bc_bi, bc_bj, bc_bk, bc_bf, bc_typ, &
-    !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, bc_mgs) &
+    !$acc&   bc_mach, bc_t0, bc_p0, bc_relfac, bc_alpha, bc_beta, bc_pamb, bc_ci, bc_rans, bc_tvec, bc_tw, bc_pg, bc_mgs, bc_conn, bc_s400, bc_x400) &
     !$acc&   private(idx, b, boff, pi, pj, wroff, nb1_, nb2_, nb3_, Im, Jm, Km, Fm, ierr, igr_, &
-    !$acc&           normal, area, Bound_Dl, Int_Dl, dlc4_, Mrec_, Mgho_, ynrec_, yngho_, beta_, wdt_)
+    !$acc&           normal, area, Bound_Dl, Int_Dl, dlc4_, Mrec_, Mgho_, ynrec_, yngho_, beta_, wdt_, &
+    !$acc&           usep_, c0p_, s1_, s2_, betap_, x400_)
     do e = 1, ne
       idx = rec(e); b = rb(e)
       boff = dboff(b); pi = dpi(b); pj = dpj(b); wroff = boff

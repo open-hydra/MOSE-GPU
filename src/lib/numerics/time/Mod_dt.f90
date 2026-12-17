@@ -53,7 +53,10 @@ contains
     !> a min-reduction (order-independent -> no FP-reorder concern). The ramp
     !> factor is evaluated on the host and passed in.
     rampa_fac = 1d0
-    if ( domain%iter < config%rampa_iter ) rampa_fac = real(domain%iter,R8)/config%rampa_iter
+    ! MOSE_open 1.0.0 Compute_dt: the ramp counts the iterations of the finest level from the restart count of a MOSE_open
+    ! solution (config%restart_iteration, MOSE_ITERATION; 0 otherwise): the printed iteration count is not changed
+    if ( domain%iter + config%restart_iteration < config%rampa_iter ) &
+      rampa_fac = real(domain%iter + config%restart_iteration,R8)/config%rampa_iter
     ! Timestep + its interior thermo-cache refresh on the var-LAST
     ! flat SoA w. Compute_dt runs at the TOP of Explicit_Step, BEFORE the P/cache/geometry
     ! enter-data residency and before any Fill_Ghost — host P is current here (synced by

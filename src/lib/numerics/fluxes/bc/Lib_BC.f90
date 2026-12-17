@@ -1172,13 +1172,14 @@ contains
 
 
   !> Device twin of BC_Extrapolation. Updates r(:) (all components).
-  subroutine BC_Extrapolation ( PWARG, r, n1, n2, n3, Im, Jm, Km, Fm, normal, area )
+  subroutine BC_Extrapolation ( PWARG, r, n1, n2, n3, Im, Jm, Km, Fm, normal, area, x400 )
     !$acc routine seq
-    use FLINT_Lib_ThermoTransport_dev, only: H0_dev
+    use FLINT_Lib_ThermoTransport_dev, only: H0_dev, co_rotot_Rtot_dev, f_ss_dev
 
     implicit none
     integer,  intent(in)    :: n1, n2, n3, Im, Jm, Km, Fm
     real(R8), intent(in)    :: normal(3), area
+    real(R8), intent(out)   :: x400   !< -w1/a1 where the gas of the cell moves into the domain (w1 = FluxSign Un < 0), else 0
     integer,  intent(in)    :: ncw, nrw, boff, pi, pj, wroff
     integer,  intent(in)    :: nur
     real(R8), intent(in)    :: ur(nur)   ! Ur of the cells (prec; 1 element otherwise): read by HLLC-PC only
@@ -1187,7 +1188,7 @@ contains
     real(R8), intent(inout) :: r(nprim, 1-gc:n1+gc, 1-gc:n2+gc, 1-gc:n3+gc)
     ! Local
     integer  :: s, FluxSign
-    real(R8) :: Prim(NPRIM_DEV), Flux(NPRIM_DEV), Un, Fmass, vmag
+    real(R8) :: Prim(NPRIM_DEV), Flux(NPRIM_DEV), Un, Fmass, vmag, rho_x_, Rg_x_
 
     do s = 1, nprim
       Prim(s) = PCELL(s, Im, Jm, Km)
@@ -1215,6 +1216,14 @@ contains
     do s = 1, nprim
       WRCELL(s,Im,Jm,Km) = WRCELL(s,Im,Jm,Km) + FluxSign * Flux(s)
     end do
+
+    ! MOSE_open 1.0.0 BC_Extrapolation: where the gas of the boundary cell moves into the domain, w1 = FluxSign Un < 0, it enters
+    ! with the state of the cell: -w1/a1 for the lines of the run (Report_400_Stage, Mod_BC)
+    x400 = 0d0
+    if ( FluxSign * Un < 0d0 ) then
+      call co_rotot_Rtot_dev ( Prim(1:nsc), rho_x_, Rg_x_ )
+      x400 = -FluxSign * Un / f_ss_dev ( Prim(1:nsc), Prim(np), rho_x_, Rg_x_ )
+    end if
 
   end subroutine BC_Extrapolation
 
@@ -1948,7 +1957,7 @@ contains
   !> the receiver ghost cells (filled by the host Ghost_Connection before
   !> BC_Fluxes), so this reads only the receiver `P` (+ flat dl) — no donor access.
   !> 4-point stencil straddling the face; HLLC at the interface. Updates r(:).
-  subroutine BC_Connection_Eul ( PWARG, r, beta_c, dlc4, n1, n2, n3, Im, Jm, Km, Fm, Normal, Area )
+  subroutine BC_Connection_Eul ( PWARG, r, beta_c, usep, dlc4, n1, n2, n3, Im, Jm, Km, Fm, Normal, Area )
     !$acc routine seq
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, f_ss_dev
     use MOSE_Lib_Riemann,              only: Riemann, rs_dev
@@ -1958,6 +1967,7 @@ contains
     implicit none
     integer,  intent(in)    :: n1, n2, n3, Im, Jm, Km, Fm
     real(R8), intent(in)    :: Normal(3), Area, beta_c
+    integer,  intent(in)    :: usep   ! 1: beta_c is the shock sensor of the cell that owns the face (bc_record_apply.inc)
     integer,  intent(in)    :: ncw, nrw, boff, pi, pj, wroff
     integer,  intent(in)    :: nur
     real(R8), intent(in)    :: ur(nur)   ! Ur of the cells (prec; 1 element otherwise): read by HLLC-PC only
@@ -1996,7 +2006,9 @@ contains
       Prim3(s) = PCELL(s,i3,j3,k3); Prim4(s) = PCELL(s,i4,j4,k4)
     end do
 
-    if (sd_dev > 0) then   ! the MOSE_open sensor of the record's cell (blk%beta(Im,Jm,Km)) from its six face neighbours
+    if (usep == 1) then    ! one flux per connection face: the sensor of the owner's cell (MOSE_open Connection_Fluxes)
+      beta_ = beta_c
+    else if (sd_dev > 0) then   ! the MOSE_open sensor of the record's cell (blk%beta(Im,Jm,Km)) from its six face neighbours
       beta_ = SD_beta ( sd_dev, PCELL(np,Im,Jm,Km), PCELL(np,Im-1,Jm,Km), PCELL(np,Im+1,Jm,Km), &
                             PCELL(np,Im,Jm-1,Km), PCELL(np,Im,Jm+1,Km), PCELL(np,Im,Jm,Km-1), PCELL(np,Im,Jm,Km+1) )
     else if (SD_space_order) then
@@ -2055,7 +2067,7 @@ contains
 
   !> mr-conn-fast 2: BC_Connection_Eul with the four stencil values read per variable where they are used (no Prim1..4
   !> arrays). The same expressions in the same order.
-  subroutine BC_Connection_Eul_lean ( PWARG, r, beta_c, dlc4, n1, n2, n3, Im, Jm, Km, Fm, Normal, Area )
+  subroutine BC_Connection_Eul_lean ( PWARG, r, beta_c, usep, dlc4, n1, n2, n3, Im, Jm, Km, Fm, Normal, Area )
     !$acc routine seq
     use FLINT_Lib_ThermoTransport_dev, only: co_rotot_Rtot_dev, f_ss_dev
     use MOSE_Lib_Riemann,              only: Riemann, rs_dev
@@ -2065,6 +2077,7 @@ contains
     implicit none
     integer,  intent(in)    :: n1, n2, n3, Im, Jm, Km, Fm
     real(R8), intent(in)    :: Normal(3), Area, beta_c
+    integer,  intent(in)    :: usep   ! 1: beta_c is the shock sensor of the cell that owns the face (bc_record_apply.inc)
     integer,  intent(in)    :: ncw, nrw, boff, pi, pj, wroff
     integer,  intent(in)    :: nur
     real(R8), intent(in)    :: ur(nur)
@@ -2096,7 +2109,9 @@ contains
       case (3); k1=Km+o1; k2=Km+o2; k3=Km+o3; k4=Km+o4
     end select
 
-    if (sd_dev > 0) then
+    if (usep == 1) then    ! one flux per connection face: the sensor of the owner's cell (MOSE_open Connection_Fluxes)
+      beta_ = beta_c
+    else if (sd_dev > 0) then
       beta_ = SD_beta ( sd_dev, PCELL(np,Im,Jm,Km), PCELL(np,Im-1,Jm,Km), PCELL(np,Im+1,Jm,Km), &
                             PCELL(np,Im,Jm-1,Km), PCELL(np,Im,Jm+1,Km), PCELL(np,Im,Jm,Km-1), PCELL(np,Im,Jm,Km+1) )
     else if (SD_space_order) then

@@ -28,6 +28,8 @@ contains
       coupling_flag = .false.
     
       call Read_BCfile ( domain(m) % bc, domain(m) % nbound, domain(m) % n_bf, m )
+      ! MOSE_open dialect: the records of type 200 against the rule of the type (MOSE_open Check_Rotational_Faces)
+      call Check_Rotational_Faces_Open ( domain(m), m )
 
       ! Block-to-rank map, second pass: now that the connection records are known the blocks
       ! go to the ranks by contiguity (before anything reads is_local_block on bc records).
@@ -43,6 +45,116 @@ contains
     end do
 
   end subroutine Setup_BC
+
+
+  !> MOSE_open 1.0.0 Check_Rotational_Faces (IO_BC.f90:916-1010 of MOSE_open):
+  !> type 200 joins the two k faces of one block (beyond a face of type 200 lies the cell next to the other k face of the same
+  !> block, in the same column, turned by the angle of the wedge or of the sector). Every record of type 200 on face f of
+  !> block b, cell (i, j, k), must lie on face 5 or 6 (R1), in a block of the mesh and inside it (R0), and have a record of
+  !> type 200 on face 11 - f of block b in the same column (R2): the first record of the file that does not stops the run
+  !> at set-up with MOSE_open's message (and its «Boundary conditions FAIL» and «STOP: boundary condition error» lines).
+  !> Without it a sector cut along k, a ring closed by 200, 200 on one k face of a wedge or on a face 1 to 4 ran with wrong
+  !> fluxes (SectorViscous split-*). The MOSE_open types of the records (bc%open_type: 0 in the GPU dialect, which is not
+  !> checked).
+  subroutine Check_Rotational_Faces_Open ( domain, level )
+    use MOSE_Mod_MPI,  only: mpi_abort_all
+    use MOSE_Global_m, only: MOSE_phase_prefix
+    use IR_Precision,  only: str
+    implicit none
+    type(MOSE_domain_type), intent(in) :: domain
+    integer, intent(in)                :: level
+    ! Local
+    type :: kface_records_type
+      integer, allocatable :: r(:,:)
+    end type kface_records_type
+    type(kface_records_type), allocatable :: rec(:,:)
+    logical, allocatable :: closed(:)
+    integer :: n, b, f, i, j, k, p, tp
+    character(len=512) :: msg
+    character(len=64)  :: bcn
+    character(len=*), parameter :: rule = ': type 200 joins the k faces of one block: '
+    character(len=*), parameter :: cut = 'cut sectors along i or j; join rings by 101 at each junction'
+
+    if ( .not. any ( domain % bc(1:domain % nbound) % open_type == 200 ) ) return
+    if ( level == 1 ) then
+      bcn = trim(MOSE_phase_prefix)//'bc.txt'
+    else
+      bcn = trim(MOSE_phase_prefix)//'bc'//trim(str(.true.,level))//'.txt'
+    end if
+
+    allocate ( closed(domain % nb) )
+    closed = .false.
+    do n = 1, domain % nbound
+      b = domain % bc(n) % b
+      f = domain % bc(n) % f
+      if ( domain % bc(n) % open_type == 200 .and. ( f == 5 .or. f == 6 ) .and. b >= 1 .and. b <= domain % nb ) &
+        closed(b) = .true.
+    end do
+    allocate ( rec(domain % nb, 5:6) )
+    do b = 1, domain % nb
+      if ( .not. closed(b) ) cycle
+      do f = 5, 6
+        allocate ( rec(b,f) % r(domain % blk(b) % dim(1), domain % blk(b) % dim(2)) )
+        rec(b,f) % r = 0
+      end do
+    end do
+    do n = 1, domain % nbound
+      b = domain % bc(n) % b
+      f = domain % bc(n) % f
+      if ( b < 1 .or. b > domain % nb ) cycle
+      if ( .not. closed(b) .or. ( f /= 5 .and. f /= 6 ) ) cycle
+      i = domain % bc(n) % i
+      j = domain % bc(n) % j
+      if ( i < 1 .or. i > domain % blk(b) % dim(1) .or. j < 1 .or. j > domain % blk(b) % dim(2) ) cycle
+      rec(b,f) % r(i,j) = n
+    end do
+
+    do n = 1, domain % nbound
+      if ( domain % bc(n) % open_type /= 200 ) cycle
+      b = domain % bc(n) % b
+      f = domain % bc(n) % f
+      i = domain % bc(n) % i
+      j = domain % bc(n) % j
+      k = domain % bc(n) % k
+      msg = ''
+      if ( f /= 5 .and. f /= 6 ) then
+        write(msg,'(3A,I0,A,I0,A,I0,A,I0,1X,I0,1X,I0,A)') '[ERROR] ', trim(bcn), ', record ', n, &
+          ': type 200 on face ', f, ' of block ', b, ' at i, j, k = ', i, j, k, &
+          ': type 200 is for the k faces (5 and 6) of a wedge or a sector only; declare symmetry (300) on the axis'
+      else if ( b < 1 .or. b > domain % nb ) then
+        write(msg,'(3A,I0,A,I0,A,I0,A,I0,A)') '[ERROR] ', trim(bcn), ', record ', n, ': type 200 on face ', f, &
+          ' of block ', b, ', but the mesh has ', domain % nb, ' blocks'
+      else if ( any ( [ i, j, k ] < 1 ) .or. any ( [ i, j, k ] > domain % blk(b) % dim ) ) then
+        write(msg,'(3A,I0,A,I0,A,I0,A,I0,1X,I0,1X,I0,A,I0,A,I0,A,I0,A)') '[ERROR] ', trim(bcn), ', record ', n, &
+          ': type 200 on face ', f, ' of block ', b, ' at i, j, k = ', i, j, k, ': the cell is outside the block, of ', &
+          domain % blk(b) % dim(1), ' x ', domain % blk(b) % dim(2), ' x ', domain % blk(b) % dim(3), ' cells'
+      else
+        p = rec(b,11-f) % r(i,j)
+        if ( p == 0 ) then
+          write(msg,'(3A,I0,A,I0,A,I0,A,I0,1X,I0,A,I0,3A,I0,A)') '[ERROR] ', trim(bcn), ', record ', n, &
+            ': type 200 on face ', f, ' of block ', b, ' at i, j = ', i, j, ', but face ', 11 - f, ' there has no record', &
+            rule, 'give face ', 11 - f, ' there type 200 too'
+        else
+          tp = domain % bc(p) % open_type
+          if ( tp == 101 .or. tp == 201 ) then
+            write(msg,'(3A,I0,A,I0,A,I0,A,I0,1X,I0,A,I0,A,I0,2A)') '[ERROR] ', trim(bcn), ', record ', n, &
+              ': type 200 on face ', f, ' of block ', b, ' at i, j = ', i, j, ', but face ', 11 - f, ' there is of type ', &
+              tp, rule, cut
+          else if ( tp /= 200 ) then
+            write(msg,'(3A,I0,A,I0,A,I0,A,I0,1X,I0,A,I0,A,I0,2A,I0,A)') '[ERROR] ', trim(bcn), ', record ', n, &
+              ': type 200 on face ', f, ' of block ', b, ' at i, j = ', i, j, ', but face ', 11 - f, ' there is of type ', &
+              tp, rule, 'give face ', 11 - f, ' there type 200 too'
+          end if
+        end if
+      end if
+      if ( len_trim(msg) > 0 ) then
+        write(*,'(A,T35,A)') '   Boundary conditions', 'FAIL'
+        write(*,'(4X,A)') trim(msg)
+        call mpi_abort_all ( 'STOP: boundary condition error (see above)' )
+      end if
+    end do
+
+  end subroutine Check_Rotational_Faces_Open
 
 
   !> Second pass of the block-to-rank partition, once the connection records are known
@@ -120,7 +232,7 @@ contains
     use IR_Precision
     use MOSE_Mod_MPI
     use MOSE_IO_BC_Open, only: BC_DIALECT_LEGACY, BC_DIALECT_OPEN, Detect_BC_Dialect, &
-                               Skip_BC_Record, Read_BC_Record_Open
+                               Skip_BC_Record, Read_BC_Record_Open, Open_BC_Begin, Open_Check_Manifolds
     implicit none
     type(MOSE_bc_type), dimension(n), intent(inout) :: bc
     integer, intent(in)                             :: n, level
@@ -187,6 +299,14 @@ contains
 
     ! Read file
     rewind(unitfile)
+    ! the MOSE_open dialect: the property lines read as MOSE_open 1.0.0 does (the line of the file in the messages)
+    if (dialect == BC_DIALECT_OPEN) then
+      if (level == 1) then
+        call Open_BC_Begin ( trim(MOSE_phase_prefix)//'bc.txt' )
+      else
+        call Open_BC_Begin ( trim(MOSE_phase_prefix)//'bc'//trim(str(.true.,level))//'.txt' )
+      end if
+    end if
     do i = 1, n
        
       ! First line is equal for every BC type
@@ -201,7 +321,7 @@ contains
       ! counters (summary print + WALL/CHIMERA/GSI flags) are left to update.
       if (dialect == BC_DIALECT_OPEN) then
 
-        call Read_BC_Record_Open ( unitfile, bc(i), ios )
+        call Read_BC_Record_Open ( unitfile, bc(i), ios, i )
 
         select case( bc(i)%type )
           case(1);            nconnect = nconnect + 1
@@ -330,6 +450,8 @@ contains
       end select
 
     end do
+    ! MOSE_open dialect: the manifold groups (501) of the 1.0.0 form, checked once every record is read (Open_Check_Manifolds)
+    if (dialect == BC_DIALECT_OPEN) call Open_Check_Manifolds ( level )
     ! Set global flags on ALL ranks (not just root) to avoid MPI deadlocks
     if (level == 1) then
       if (nwall > 0) WALL = .true.

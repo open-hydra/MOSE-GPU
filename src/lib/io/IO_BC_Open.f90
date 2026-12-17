@@ -26,6 +26,7 @@ module MOSE_IO_BC_Open
   public :: Detect_BC_Dialect
   public :: Skip_BC_Record
   public :: Read_BC_Record_Open
+  public :: Open_BC_Begin, Open_Check_Manifolds
 
   integer, parameter :: BC_DIALECT_LEGACY = 0
   integer, parameter :: BC_DIALECT_OPEN   = 1
@@ -49,6 +50,20 @@ module MOSE_IO_BC_Open
   !> 408 (MOSE_open BC_Inlet_un_T): the normal velocity un in bc%p0, the static T in bc%T0 (BC_Subsonic_Inflow, mass-flux
   !> branch, Un3 = rel_fac un + (1 - rel_fac) Un)
   real(R8), parameter :: MACH_VELOCITY_T  = -2.0d0
+
+  !> The reading of the property lines as MOSE_open 1.0.0 (IO_BC.f90 of MOSE_open: Next_Line, BC_Line_Error, Need_R, Need_I,
+  !> Empty_Field): each property line is read whole and its values from that line only, so that a short line, or a word for a
+  !> number, stops the run at set-up with the line of the file, the record and the type (a list-directed read of the unit took
+  !> the missing values from the next line: BCInput «short», segmentation fault); a value left empty (two commas) stops it
+  !> with its name. EMPTY / IEMPTY: the value of a field before the read, left there by an empty field.
+  real(R8), parameter :: EMPTY  = -huge(1.0_R8)
+  integer,  parameter :: IEMPTY = -huge(1)
+  integer,           save :: open_line = 0          !< the line of the file last read (records and property lines)
+  character(len=64), save :: open_bc_name = 'bc.txt'
+  !> The manifold records (501, the group form of MOSE_open 1.0.0) of the file being read: group id and role, for
+  !> Open_Check_Manifolds
+  integer, allocatable, save :: open_man(:,:)
+  integer,              save :: open_nman = 0
 
 contains
 
@@ -74,7 +89,7 @@ contains
       select case (ti)
         case (0)
           cycle                          ! no property line in either dialect: keep looking
-        case (100,101,102,103,200,201,300,301:309,400:410,420,501,502)
+        case (100,101,102,103,104,200,201,300,301:309,400:410,420,501:506)
           dialect = BC_DIALECT_OPEN
           exit
         case (1,2,3,4,5,6,8,9,10,11,12,13,14,22,23,666,667,999,1000,1001)
@@ -115,9 +130,11 @@ contains
       end select
     else
       select case (ti)
-        case (101,103,201,301:309,401:408,410,420,501,502)
+        ! as the prescan of MOSE_open 1.0.0 (IO_BC.f90: 501-506 one property line, 102 and 104 variable length): the
+        ! records 503-506 and 104 are refused by Read_BC_Record_Open, so the count must reach them first
+        case (101,103,201,301:309,401:408,410,420,501:506)
           read( unitfile,*,iostat=ios )
-        case (102)
+        case (102,104)
           read( unitfile,*,iostat=ios ) nd(1), nd(2)
           do s = 1, nd(1)+nd(2)
             read( unitfile,*,iostat=ios )
@@ -132,20 +149,28 @@ contains
   !> Read the property line(s) of one MOSE_open record into the legacy fields of
   !> bc, and rewrite bc%type to the legacy id. The record header (b,i,j,k,f,type)
   !> has already been read by the caller.
-  subroutine Read_BC_Record_Open ( unitfile, bc, ios )
+  subroutine Read_BC_Record_Open ( unitfile, bc, ios, irec )
     implicit none
     integer, intent(in)                 :: unitfile
     type(MOSE_bc_type), intent(inout)   :: bc
     integer, intent(inout)              :: ios
+    integer, intent(in)                 :: irec      !< the record (its place in the file), for the messages
     ! Local
     integer            :: cc, s, ip
     integer            :: open_type
     real(R8)           :: k_rough, eps_wall, rho_grain, sf_geo, psub, psup
-    character(len=32)  :: p0file, alpha_tok, beta_tok
+    real(R8)           :: man_r(5)
+    integer            :: man_i(2)
+    character(len=32)  :: alpha_tok, beta_tok
+    character(len=256) :: p0file              ! (MOSE_open: llen) a name with directories longer than 32 characters
     character(len=256) :: q2d_line
+    character(len=512) :: msg402
+    character(len=:), allocatable :: pl
 
     open_type = bc % type
     bc % open_type = open_type
+    open_line = open_line + 1          ! the record line, read by the caller
+    pl = ''
 
     select case (open_type)
 
@@ -161,18 +186,33 @@ contains
       ! ── 101/201: block connection (201 = translational periodic connection) ──
       ! MOSE_open dispatches both exactly like a connection (case(101,102,201)).
       case (101, 201)
-        read( unitfile,*,iostat=ios ) &
+        bc%bs = IEMPTY; bc%is = IEMPTY; bc%js = IEMPTY; bc%ks = IEMPTY; bc%fs = IEMPTY
+        bc%d11 = IEMPTY; bc%d12 = IEMPTY; bc%d21 = IEMPTY; bc%d22 = IEMPTY
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) &
           bc%bs, bc%is, bc%js, bc%ks, bc%fs, bc%d11, bc%d12, bc%d21, bc%d22
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_I_Open ( irec, open_type, [ bc%bs, bc%is, bc%js, bc%ks, bc%fs, bc%d11, bc%d12, bc%d21, bc%d22 ], &
+                           'bs is js ks fs d11 d12 d21 d22' )
         allocate ( bc % Pg (nprim, 6) )
         bc % type = 1
 
       ! ── 102: chimera overlap ────────────────────────────────────────────────
       case (102)
-        read( unitfile,*,iostat=ios ) (bc%ni(cc),cc=1,2)
+        bc%ni = IEMPTY
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) (bc%ni(cc),cc=1,2)
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_I_Open ( irec, open_type, bc%ni(1:2), 'n1 n2' )
         allocate ( bc%donorID(1:sum(bc%ni),1:4) )
         allocate ( bc%volume_fraction(1:sum(bc%ni)) )
         do s = 1, sum(bc%ni)
-          read( unitfile,*,iostat=ios ) bc%donorID(s,1:4), bc%volume_fraction(s)
+          bc%donorID(s,1:4) = IEMPTY; bc%volume_fraction(s) = EMPTY
+          call Next_Line_Open ( unitfile, pl, ios )
+          if ( ios == 0 ) read( pl,*,iostat=ios ) bc%donorID(s,1:4), bc%volume_fraction(s)
+          if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+          call Need_I_Open ( irec, open_type, bc%donorID(s,1:4), 'bD iD jD kD' )
+          call Need_R_Open ( irec, open_type, bc%volume_fraction(s:s), 'vol_frac' )
         end do
         allocate ( bc % Pg (nprim, 6) )
         bc % type = 666
@@ -180,8 +220,14 @@ contains
       ! ── 103: coupled multi-solver wall ──────────────────────────────────────
       case (103)
         coupling_flag( bc%b , bc%f ) = .true.
-        read( unitfile,*,iostat=ios ) &
+        bc%bs = IEMPTY; bc%is = IEMPTY; bc%js = IEMPTY; bc%ks = IEMPTY; bc%fs = IEMPTY
+        bc%d11 = IEMPTY; bc%d12 = IEMPTY; bc%d21 = IEMPTY; bc%d22 = IEMPTY
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) &
           bc%bs, bc%is, bc%js, bc%ks, bc%fs, bc%d11, bc%d12, bc%d21, bc%d22
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_I_Open ( irec, open_type, [ bc%bs, bc%is, bc%js, bc%ks, bc%fs, bc%d11, bc%d12, bc%d21, bc%d22 ], &
+                           'bs is js ks fs d11 d12 d21 d22' )
         allocate ( bc%ext_flux(nprim) )
         bc%ext_flux = 0.0d0
         allocate ( bc % Pg (1, 6) )
@@ -202,21 +248,33 @@ contains
       ! ── 301: viscous wall, prescribed heat flux (q, ks, eps) ────────────────
       case (301)
         viscous_flag( bc%b , bc%f ) = .true.
-        read( unitfile,*,iostat=ios ) bc%qw, k_rough, eps_wall
+        bc%qw = EMPTY; k_rough = 0d0; eps_wall = 0d0
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) bc%qw, k_rough, eps_wall
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_R_Open ( irec, open_type, [ bc%qw ], 'q_wall' )
         call Refuse_Unsupported_Wall_Extras ( open_type, k_rough, eps_wall )
         bc % type = 5
 
       ! ── 302: viscous wall, prescribed temperature (T, ks, eps) ──────────────
       case (302)
         viscous_flag( bc%b , bc%f ) = .true.
-        read( unitfile,*,iostat=ios ) bc%Tw, k_rough, eps_wall
+        bc%Tw = EMPTY; k_rough = 0d0; eps_wall = 0d0
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) bc%Tw, k_rough, eps_wall
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_R_Open ( irec, open_type, [ bc%Tw ], 'T_wall' )
         call Refuse_Unsupported_Wall_Extras ( open_type, k_rough, eps_wall )
         bc % type = 6
 
       ! ── 303: viscous wall, temperature + radiative flux (melting) ───────────
       case (303)
         viscous_flag( bc%b , bc%f ) = .true.
-        read( unitfile,*,iostat=ios ) bc%Tw, bc%qrad, k_rough
+        bc%Tw = EMPTY; bc%qrad = EMPTY; k_rough = 0d0
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) bc%Tw, bc%qrad, k_rough
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_R_Open ( irec, open_type, [ bc%Tw, bc%qrad ], 'T_wall q_rad' )
         call Refuse_Unsupported_Wall_Extras ( open_type, k_rough, 0.0d0 )
         bc % type = 8
 
@@ -225,16 +283,24 @@ contains
       ! groups it with the legacy id 9 (HDPE / generic ablation).
       case (304)
         viscous_flag( bc%b , bc%f ) = .true.
-        read( unitfile,*,iostat=ios ) bc%qrad, k_rough
+        bc%qrad = EMPTY; k_rough = 0d0
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) bc%qrad, k_rough
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_R_Open ( irec, open_type, [ bc%qrad ], 'q_rad' )
         call Refuse_Unsupported_Wall_Extras ( open_type, k_rough, 0.0d0 )
         bc % type = 9
 
       ! ── 401: subsonic inlet, stagnation T0 + p0 ─────────────────────────────
       case (401)
         allocate( bc % ci(1 : nsc+nrans) )
-        read( unitfile,*,iostat=ios ) &
+        bc%T0 = EMPTY; bc%p0 = EMPTY; bc%rel_fac = EMPTY; bc%ci = EMPTY; alpha_tok = ' '; beta_tok = ' '
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) &
           bc%T0, bc%p0, alpha_tok, beta_tok, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_Inlet_Open ( irec, open_type, bc, [ bc%T0, bc%p0 ], 'T0 p0', alpha_tok, beta_tok )
         call Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
         bc%mach = MACH_STAGNATION
         bc%pamb = PAMB_FORCE_INFLOW
@@ -243,10 +309,18 @@ contains
       ! ── 402: subsonic inlet, stagnation T0 + time-varying p0 ────────────────
       case (402)
         allocate( bc % ci(1 : nsc+nrans) )
-        read( unitfile,*,iostat=ios ) &
-          bc%T0, p0file, alpha_tok, beta_tok, bc%rel_fac, &
-          (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
-        call bc%p0time%initialize(file=p0file, bar=.true.)
+        ! read as one line and split by hand (MOSE_open Read_Inlet_402): read as a list, a file name with a directory would
+        ! end at its slash, and the values after it would be lost
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) then
+          call Read_Inlet_402_Open ( pl, bc, p0file, alpha_tok, beta_tok, ios, msg402 )
+        else
+          msg402 = 'the property line is missing'
+        end if
+        if ( ios /= 0 ) call Stop_Open_Line ( irec, open_type, trim(msg402) )
+        ! the table in Pa, as MOSE_open 1.0.0 reads it (IO_BC.f90 of MOSE_open: p0time%initialize(file)); the GPU format keeps
+        ! its tables in bar
+        call bc%p0time%initialize(file=p0file, bar=.false.)
         call Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
         bc%mach = MACH_STAGNATION
         bc%pamb = PAMB_FORCE_INFLOW
@@ -257,9 +331,13 @@ contains
       ! mach == -10 (identical static-T recovery formula).
       case (403)
         allocate( bc % ci(1 : nsc+nrans) )
-        read( unitfile,*,iostat=ios ) &
+        bc%T0 = EMPTY; bc%p0 = EMPTY; bc%rel_fac = EMPTY; bc%ci = EMPTY; alpha_tok = ' '; beta_tok = ' '
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) &
           bc%T0, bc%p0, alpha_tok, beta_tok, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_Inlet_Open ( irec, open_type, bc, [ bc%T0, bc%p0 ], 'T0 g', alpha_tok, beta_tok )
         call Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
         call Inward_Mass_Flux ( bc, open_type, bc%p0, 'g' )
         bc%mach = MACH_MASSFLUX_T0
@@ -273,9 +351,13 @@ contains
       ! (no relaxation) is an exact translation.
       case (404)
         allocate( bc % ci(1 : nsc+nrans) )
-        read( unitfile,*,iostat=ios ) &
+        bc%T0 = EMPTY; bc%p0 = EMPTY; bc%rel_fac = EMPTY; bc%ci = EMPTY; alpha_tok = ' '; beta_tok = ' '
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) &
           bc%T0, bc%p0, alpha_tok, beta_tok, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_Inlet_Open ( irec, open_type, bc, [ bc%T0, bc%p0 ], 'T g', alpha_tok, beta_tok )
         call Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
         if (bc%rel_fac /= 1.0d0) then
           write(*,*) '  [ERROR] BC 404 (mass flux + static T) with rel_fac = ', bc%rel_fac
@@ -296,9 +378,13 @@ contains
       ! of the face into the domain at every call.
       case (405)
         allocate( bc % ci(1 : nsc+nrans) )
-        read( unitfile,*,iostat=ios ) &
+        bc%mach = EMPTY; bc%T0 = EMPTY; bc%p0 = EMPTY; bc%rel_fac = EMPTY; bc%ci = EMPTY; alpha_tok = ' '; beta_tok = ' '
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) &
           bc%mach, bc%T0, bc%p0, alpha_tok, beta_tok, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_Inlet_Open ( irec, open_type, bc, [ bc%mach, bc%T0, bc%p0 ], 'mach T p', alpha_tok, beta_tok )
         call Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
         ! Any Mach, as MOSE_open (BC_Inlet_Supersonic_Static: the state of Mach, T, p in the ghost and the Riemann flux,
         ! subsonic Machs included): the marker sends the record to the supersonic closure whatever its Mach, and closes
@@ -311,9 +397,13 @@ contains
       ! the flow enters, back-pressure outlet when it leaves.
       case (407)
         allocate( bc % ci(1 : nsc+nrans) )
-        read( unitfile,*,iostat=ios ) &
+        bc%T0 = EMPTY; bc%p0 = EMPTY; bc%pamb = EMPTY; bc%rel_fac = EMPTY; bc%ci = EMPTY; alpha_tok = ' '; beta_tok = ' '
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) &
           bc%T0, bc%p0, bc%pamb, alpha_tok, beta_tok, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_Inlet_Open ( irec, open_type, bc, [ bc%T0, bc%p0, bc%pamb ], 'T0 p0 p_back', alpha_tok, beta_tok )
         call Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
         bc%mach = MACH_STAGNATION
         bc % type = 4
@@ -323,7 +413,9 @@ contains
       ! comma, the legacy one with a blank.
       case (410)
         allocate ( bc % Pg (nprim, 6) )
-        read( unitfile,'(A)',iostat=ios ) q2d_line
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        q2d_line = pl
         q2d_line = adjustl(q2d_line)
         ip = index(trim(q2d_line), ',')
         if (ip > 0) then
@@ -344,29 +436,71 @@ contains
       ! Newton of the face), g in pamb.
       case (420)
         allocate( bc % ci(1 : nsc+nrans) )
-        read( unitfile,*,iostat=ios ) &
+        bc%T0 = EMPTY; bc%p0 = EMPTY; psub = EMPTY; psup = EMPTY; bc%pamb = EMPTY; bc%rel_fac = EMPTY; bc%ci = EMPTY
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) &
           bc%T0, bc%p0, psub, psup, bc%pamb, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_R_Open ( irec, open_type, [ bc%T0, bc%p0, psub, psup ], 'T0 p0 p_sub p_sup' )
+        call Need_R_Open ( irec, open_type, [ bc%pamb, bc%rel_fac ], 'g rel_fac' )
+        call Need_R_Open ( irec, open_type, bc%ci(nrans+1:nrans+nsc), 'massf' )
+        call Need_R_Open ( irec, open_type, bc%ci(1:nrans), 'turb' )
         call Inward_Mass_Flux ( bc, open_type, bc%pamb, 'g' )
         call Nozzle_States ( bc, psub, psup )
         bc % type = 22
 
       ! ── 501: manifold mean connection ───────────────────────────────────────
       case (501)
-        read( unitfile,*,iostat=ios ) bc%bs, bc%fs
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        if ( Count_Values_Open ( pl ) >= 7 ) then
+          ! MOSE_open 1.0.0 (ATLAS): gid, role, K, rel_fac, mdot_ratio, p0_ratio, dh0 -- a manifold group (IO_BC.f90 and
+          ! Lib_BC_Fluxes_Manifold.f90 of MOSE_open), checked as MOSE_open does (Need_Manifold here, the groups once every
+          ! record is read: Open_Check_Manifolds), which the GPU then refuses: it has no such model
+          man_i = IEMPTY; man_r = EMPTY
+          read( pl,*,iostat=ios ) man_i(1), man_i(2), man_r(1:5)
+          if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+          call Need_I_Open ( irec, open_type, man_i, 'gid role' )
+          call Need_R_Open ( irec, open_type, man_r, 'K rel_fac mdot_ratio p0_ratio dh0' )
+          call Need_Manifold_Open ( irec, man_i, man_r )
+          if ( .not. allocated(open_man) ) allocate ( open_man(2, 64) )
+          if ( open_nman == size(open_man,2) ) then
+            block
+              integer, allocatable :: t(:,:)
+              allocate ( t(2, 2*open_nman) ); t(:,1:open_nman) = open_man(:,1:open_nman)
+              call move_alloc ( t, open_man )
+            end block
+          end if
+          open_nman = open_nman + 1
+          open_man(:,open_nman) = man_i
+        else
+          ! the legacy form: the mean connection to block bs, face fs
+          read( pl,*,iostat=ios ) bc%bs, bc%fs
+          if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        end if
         bc % type = 1001
 
       ! ── 502: SRM grain boundary ─────────────────────────────────────────────
       ! Open order: Taf, a, n, pRef, rhoGrain, SF, massf(1:nsc). haf is no longer
       ! written by ATLAS (zero); rhoGrain/SF_geo have no legacy counterpart.
       case (502)
-        viscous_flag( bc%b , bc%f ) = .true.
-        allocate( bc % ci(1 : nsc) )
-        bc%haf = 0.0d0
-        read( unitfile,*,iostat=ios ) bc%Taf, bc%aCoeff, bc%n, bc%pRef, &
-          rho_grain, sf_geo, (bc%ci(s), s = 1, nsc)
-        bc%SF = sf_geo
-        bc % type = 14
+        ! a declared refusal (grain and ablative walls are not ported): the grain of MOSE_open 1.0.0 is not
+        ! the GPU grain (type 14, another property line, the GPU format)
+        call Stop_Open_Line ( irec, open_type, 'the grain of MOSE_open 1.0.0 (502) is not on the GPU: the GPU grain reads '// &
+                              'another property line (write it in the GPU format)' )
+
+      ! ── 503-506: gas-surface walls of MOSE_open 1.0.0 ───────────────────────
+      ! 503 melting, 504 pyrolysis, 505 surface reactions, 506 pyrolysing ablator: a declared refusal, on
+      ! the record line, before its property line is read
+      case (503:506)
+        call Stop_Open_Line ( irec, open_type, 'the gas-surface walls of MOSE_open 1.0.0 (503 melting, 504 pyrolysis, '// &
+                              '505 surface reactions, 506 pyrolysing ablator) are not on the GPU' )
+
+      ! ── 104: chimera coupled with another solver (MOSE_open 1.0.0: donors are FUSS cells) ──
+      case (104)
+        call Stop_Open_Line ( irec, open_type, 'the chimera coupled with another solver of MOSE_open 1.0.0 (104) is not '// &
+                              'on the GPU' )
 
       ! ── 406: back-pressure outlet ───────────────────────────────────────────
       ! No legacy counterpart: the legacy outflow branch neither relaxes the exit
@@ -374,7 +508,11 @@ contains
       ! (BC_Outlet) implements MOSE_open's contract; host path only, the device
       ! capability guard stops on it.
       case (406)
-        read( unitfile,*,iostat=ios ) bc%pamb, bc%rel_fac
+        bc%pamb = EMPTY; bc%rel_fac = EMPTY
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) bc%pamb, bc%rel_fac
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_R_Open ( irec, open_type, [ bc%pamb, bc%rel_fac ], 'p_back rel_fac' )
         bc % type = 24
 
       ! ── 408: inlet, prescribed normal velocity + static T ───────────────────
@@ -386,9 +524,13 @@ contains
       ! ghost of MOSE_open (Lib_Ghost case default) instead of zero gradient.
       case (408)
         allocate( bc % ci(1 : nsc+nrans) )
-        read( unitfile,*,iostat=ios ) &
+        bc%T0 = EMPTY; bc%un = EMPTY; bc%rel_fac = EMPTY; bc%ci = EMPTY; alpha_tok = ' '; beta_tok = ' '
+        call Next_Line_Open ( unitfile, pl, ios )
+        if ( ios == 0 ) read( pl,*,iostat=ios ) &
           bc%T0, bc%un, alpha_tok, beta_tok, bc%rel_fac, &
           (bc%ci(s), s = nrans+1, nrans+nsc), (bc%ci(s), s = 1, nrans)
+        if ( ios /= 0 ) call Line_Error_Open ( irec, open_type, pl )
+        call Need_Inlet_Open ( irec, open_type, bc, [ bc%T0, bc%un ], 'T un', alpha_tok, beta_tok )
         call Set_Inflow_Direction ( bc, alpha_tok, beta_tok, open_type )
         call Inward_Mass_Flux ( bc, open_type, bc%un, 'un' )
         bc%p0   = bc%un
@@ -791,5 +933,331 @@ contains
     endif
 
   end subroutine Refuse_Unsupported_Wall_Extras
+
+
+  !─────────────────────────────────────────────────────────────────────────────
+  !> The reading of the property lines as MOSE_open 1.0.0 (IO_BC.f90 of MOSE_open).
+  !> Open_BC_Begin: before the records of a file are read (the line count, the name of the file in the
+  !> messages, the manifold records).
+  subroutine Open_BC_Begin ( name )
+    implicit none
+    character(len=*), intent(in) :: name
+    open_line    = 0
+    open_bc_name = name
+    open_nman    = 0
+  end subroutine Open_BC_Begin
+
+
+  !> Next_Line_Open: the next line of the file that is not blank, whole (MOSE_open Next_Line, Read_Line): open_line counts
+  !> every line read, blank ones included. A last line without its end-of-line mark is still a line.
+  subroutine Next_Line_Open ( unit, line, ios )
+    implicit none
+    integer, intent(in)                        :: unit
+    character(len=:), allocatable, intent(out) :: line
+    integer, intent(out)                       :: ios
+    ! Local
+    character(len=256) :: piece
+    integer :: nread
+    do
+      line = ''
+      do
+        read ( unit, '(A)', advance='no', iostat=ios, size=nread ) piece
+        line = line // piece(1:nread)
+        if ( ios /= 0 ) exit
+      end do
+      if ( is_iostat_eor(ios) ) ios = 0
+      if ( is_iostat_end(ios) .and. len(line) > 0 ) ios = 0
+      if ( ios /= 0 ) exit
+      open_line = open_line + 1
+      if ( len_trim(line) > 0 ) exit
+    end do
+  end subroutine Next_Line_Open
+
+
+  !> Stop the run at set-up on line open_line of the file, record n, type btype, with msg (all ranks read the file)
+  subroutine Stop_Open_Line ( n, btype, msg )
+    use MOSE_Mod_MPI, only: mpi_abort_all
+    implicit none
+    integer, intent(in)          :: n, btype
+    character(len=*), intent(in) :: msg
+    character(len=640) :: head
+    write(head,'(3A,I0,A,I0,A,I0,2A)') '[ERROR] ', trim(open_bc_name), ' line ', open_line, ' (record ', n, ', type ', btype, &
+      '): ', msg
+    call mpi_abort_all ( trim(head) )
+  end subroutine Stop_Open_Line
+
+
+  !> MOSE_open BC_Line_Error: a property line that cannot be read as the values of its type (short, or a value that is
+  !> not a number); an empty line is the end of the file
+  subroutine Line_Error_Open ( n, btype, line )
+    use MOSE_Mod_MPI, only: mpi_abort_all
+    implicit none
+    integer, intent(in)          :: n, btype
+    character(len=*), intent(in) :: line
+    character(len=200) :: head
+    if ( len_trim(line) == 0 ) then
+      write(head,'(3A,I0,A,I0)') '[ERROR] ', trim(open_bc_name), ' ends at line ', open_line, ', before the end of record ', n
+      call mpi_abort_all ( trim(head) )
+    end if
+    call Stop_Open_Line ( n, btype, 'the line is short or holds a value that is not a number: "'// &
+                          trim(line(1:min(len(line),200)))//'"' )
+  end subroutine Line_Error_Open
+
+
+  !> MOSE_open Need_R, Need_I, Empty_Field: the first of the values v still empty after the read stops the run with its
+  !> name (names: blank-separated, in the order of the line; the last one stands for the values after it)
+  subroutine Need_R_Open ( n, btype, v, names )
+    implicit none
+    integer, intent(in)          :: n, btype
+    real(R8), intent(in)         :: v(:)
+    character(len=*), intent(in) :: names
+    integer :: k
+    do k = 1, size(v)
+      if ( v(k) == EMPTY ) call Stop_Open_Line ( n, btype, 'the value of '//trim(Name_Of_Open(names,k))// &
+                                                 ' is empty (docs/user-guide/reference/boundary-conditions.md)' )
+    end do
+  end subroutine Need_R_Open
+
+
+  subroutine Need_I_Open ( n, btype, v, names )
+    implicit none
+    integer, intent(in)          :: n, btype
+    integer, intent(in)          :: v(:)
+    character(len=*), intent(in) :: names
+    integer :: k
+    do k = 1, size(v)
+      if ( v(k) == IEMPTY ) call Stop_Open_Line ( n, btype, 'the value of '//trim(Name_Of_Open(names,k))// &
+                                                  ' is empty (docs/user-guide/reference/boundary-conditions.md)' )
+    end do
+  end subroutine Need_I_Open
+
+
+  !> MOSE_open Need_Inlet (the emptiness part): the leading values, alpha, beta, rel_fac, mass fractions, turbulence values
+  subroutine Need_Inlet_Open ( n, btype, bc, lead, names, alpha_tok, beta_tok )
+    implicit none
+    integer, intent(in)            :: n, btype
+    type(MOSE_bc_type), intent(in) :: bc
+    real(R8), intent(in)           :: lead(:)
+    character(len=*), intent(in)   :: names, alpha_tok, beta_tok
+    call Need_R_Open ( n, btype, lead, names )
+    if ( len_trim(alpha_tok) == 0 ) call Stop_Open_Line ( n, btype, &
+      'the value of alpha is empty (docs/user-guide/reference/boundary-conditions.md)' )
+    if ( len_trim(beta_tok) == 0 ) call Stop_Open_Line ( n, btype, &
+      'the value of beta is empty (docs/user-guide/reference/boundary-conditions.md)' )
+    call Need_R_Open ( n, btype, [ bc%rel_fac ], 'rel_fac' )
+    call Need_R_Open ( n, btype, bc%ci(nrans+1:nrans+nsc), 'massf' )
+    call Need_R_Open ( n, btype, bc%ci(1:nrans), 'turb' )
+  end subroutine Need_Inlet_Open
+
+
+  !> MOSE_open Name_Of: the k-th blank-separated word of names, or the last one when there are fewer
+  pure function Name_Of_Open ( names, k ) result ( w )
+    implicit none
+    character(len=*), intent(in) :: names
+    integer, intent(in)          :: k
+    character(len=len(names))    :: w
+    integer :: p, q, m
+    w = ' '
+    p = 1
+    m = 0
+    do
+      do while ( p <= len_trim(names) )
+        if ( names(p:p) /= ' ' ) exit
+        p = p + 1
+      end do
+      if ( p > len_trim(names) ) exit
+      q = index ( names(p:), ' ' )
+      if ( q == 0 ) then
+        q = len(names) + 1
+      else
+        q = p + q - 1
+      end if
+      m = m + 1
+      w = names(p:q-1)
+      if ( m == k ) exit
+      p = q
+    end do
+  end function Name_Of_Open
+
+
+  !> The number of values of a line, separated by commas or blanks (the form of a 501 line)
+  pure integer function Count_Values_Open ( line ) result ( nv )
+    implicit none
+    character(len=*), intent(in) :: line
+    integer :: p, n
+    logical :: inval
+    nv = 0
+    inval = .false.
+    n = len_trim(line)
+    do p = 1, n
+      if ( line(p:p) == ' ' .or. line(p:p) == ',' .or. line(p:p) == achar(9) ) then
+        inval = .false.
+      else if ( .not. inval ) then
+        inval = .true.
+        nv = nv + 1
+      end if
+    end do
+  end function Count_Values_Open
+
+
+  !> MOSE_open Read_Inlet_402: the property line of an inlet 402 split by hand into T0, p0 file, alpha, beta, rel_fac, mass
+  !> fractions (nsc), turbulence values (nrans); separators a comma or blanks, a value in quotes taken whole; unlike
+  !> list-directed input a slash is part of a value (a file name with a directory). ios /= 0 with msg when the line is short,
+  !> a value is empty or is not a number, or the file name does not fit p0file.
+  subroutine Read_Inlet_402_Open ( line, bc, p0file, alpha_tok, beta_tok, ios, msg )
+    implicit none
+    character(len=*), intent(in)       :: line
+    type(MOSE_bc_type), intent(inout)  :: bc
+    character(len=*), intent(out)      :: p0file, alpha_tok, beta_tok
+    integer, intent(out)               :: ios
+    character(len=*), intent(out)      :: msg
+    character(len=len(line)) :: tok(5 + nsc + nrans)
+    integer :: ntok, need, p, n, s
+    character(len=1) :: q
+    ios = 0
+    msg = ' '
+    need = 5 + nsc + nrans
+    ntok = 0
+    p = 1
+    n = len_trim(line)
+    do while ( ntok < need )
+      do while ( p <= n )
+        if ( line(p:p) /= ' ' .and. line(p:p) /= achar(9) ) exit
+        p = p + 1
+      end do
+      if ( p > n ) exit
+      ntok = ntok + 1
+      tok(ntok) = ' '
+      if ( line(p:p) == ',' ) then
+        ios = 1
+        write(msg,'(A,I0,A)') 'value ', ntok, ' is empty'
+        return
+      else if ( line(p:p) == '"' .or. line(p:p) == "'" ) then
+        q = line(p:p)
+        s = index ( line(p+1:n), q )
+        if ( s == 0 ) then
+          ios = 1
+          write(msg,'(A,I0,A)') 'the quotes of value ', ntok, ' are not closed'
+          return
+        end if
+        tok(ntok) = line(p+1:p+s-1)
+        p = p + s + 1
+      else
+        s = p
+        do while ( p <= n )
+          if ( line(p:p) == ' ' .or. line(p:p) == ',' .or. line(p:p) == achar(9) ) exit
+          p = p + 1
+        end do
+        tok(ntok) = line(s:p-1)
+      end if
+      do while ( p <= n )
+        if ( line(p:p) /= ' ' .and. line(p:p) /= achar(9) ) exit
+        p = p + 1
+      end do
+      if ( p <= n ) then
+        if ( line(p:p) == ',' ) p = p + 1
+      end if
+    end do
+    if ( ntok < need ) then
+      ios = 1
+      write(msg,'(A,I0,A,I0,A)') 'it holds ', ntok, ' values, the inlet needs ', need, &
+        ' (T0, p0 file, alpha, beta, rel_fac, mass fractions, turbulence values)'
+      return
+    end if
+    read ( tok(1), *, iostat=ios ) bc % T0
+    if ( ios /= 0 ) then
+      msg = 'T0 is not a number: '//trim(tok(1))
+      return
+    end if
+    if ( len_trim(tok(2)) > len(p0file) ) then
+      ios = 1
+      write(msg,'(A,I0,A)') 'the name of the p0 file is longer than ', len(p0file), ' characters'
+      return
+    end if
+    p0file    = tok(2)
+    alpha_tok = tok(3)
+    beta_tok  = tok(4)
+    read ( tok(5), *, iostat=ios ) bc % rel_fac
+    if ( ios /= 0 ) then
+      msg = 'rel_fac is not a number: '//trim(tok(5))
+      return
+    end if
+    do s = 1, nsc
+      read ( tok(5+s), *, iostat=ios ) bc % ci(nrans+s)
+      if ( ios /= 0 ) then
+        msg = 'a mass fraction is not a number: '//trim(tok(5+s))
+        return
+      end if
+    end do
+    do s = 1, nrans
+      read ( tok(5+nsc+s), *, iostat=ios ) bc % ci(s)
+      if ( ios /= 0 ) then
+        msg = 'a turbulence value is not a number: '//trim(tok(5+nsc+s))
+        return
+      end if
+    end do
+  end subroutine Read_Inlet_402_Open
+
+
+  !> MOSE_open Need_Manifold: the values of a 501 line of the group form (man_i: gid, role; man_r: K, rel_fac, mdot_ratio,
+  !> p0_ratio, dh0)
+  subroutine Need_Manifold_Open ( n, man_i, man_r )
+    implicit none
+    integer, intent(in)  :: n, man_i(2)
+    real(R8), intent(in) :: man_r(5)
+    character(len=300) :: msg
+    msg = ' '
+    if ( man_i(1) < 1 ) then
+      write(msg,'(A,I0,A)') 'the group id is ', man_i(1), '; the ids of the manifolds start at 1'
+    else if ( man_i(2) /= 1 .and. man_i(2) /= 2 ) then
+      write(msg,'(A,I0,A)') 'the role is ', man_i(2), &
+        '; it is 1 (outlet: the gas leaves the domain through the face) or 2 (inlet: it comes back)'
+    else if ( man_r(1) < 0d0 ) then
+      write(msg,'(A,ES12.5,A)') 'K = ', man_r(1), ' is negative; the loss on the dynamic head of the outlet faces is 0 or positive'
+    else if ( man_r(2) <= 0d0 .or. man_r(2) > 1d0 ) then
+      write(msg,'(A,ES12.5,A)') 'rel_fac = ', man_r(2), ' is outside (0, 1]'
+    else if ( man_r(3) <= 0d0 ) then
+      write(msg,'(A,ES12.5,A)') 'mdot_ratio = ', man_r(3), &
+        ' is not positive; it is the mass flow of the inlet faces over that of the outlet faces'
+    else if ( man_r(4) <= 0d0 ) then
+      write(msg,'(A,ES12.5,A)') 'p0_ratio = ', man_r(4), &
+        ' is not positive; it is the total pressure of the inlet faces over that of the outlet faces'
+    end if
+    if ( len_trim(msg) > 0 ) call Stop_Open_Line ( n, 501, trim(msg) )
+  end subroutine Need_Manifold_Open
+
+
+  !> Once every record of the file is read: the manifold groups of the 1.0.0 form (501), as MOSE_open Manifold_Setup checks
+  !> them (an outlet and an inlet face in each group: MOSE_open's message), then the refusal of the GPU, which has no model of
+  !> a manifold group (the legacy 501 of the GPU is the mean connection to one block face, another record form)
+  subroutine Open_Check_Manifolds ( level )
+    use MOSE_Mod_MPI, only: mpi_abort_all
+    implicit none
+    integer, intent(in) :: level
+    integer :: i, m, ng, nout, nin
+    integer :: gids(max(open_nman,1))
+    character(len=400) :: msg
+    if ( open_nman == 0 ) return
+    ng = 0
+    do i = 1, open_nman
+      if ( all ( gids(1:ng) /= open_man(1,i) ) ) then
+        ng = ng + 1
+        gids(ng) = open_man(1,i)
+      end if
+    end do
+    do m = 1, ng
+      nout = count ( open_man(1,1:open_nman) == gids(m) .and. open_man(2,1:open_nman) == 1 )
+      nin  = count ( open_man(1,1:open_nman) == gids(m) .and. open_man(2,1:open_nman) == 2 )
+      if ( nout == 0 .or. nin == 0 ) then
+        write(msg,'(A,I0,A,I0,A,I0,A,I0,A)') '[ERROR] manifold group ', gids(m), ' of grid level ', level, ' has ', &
+          nout, ' outlet and ', nin, ' inlet records: a manifold joins at least '// &
+          'one face where the gas leaves the domain (role 1) and one where it comes back (role 2)'
+        call mpi_abort_all ( trim(msg) )
+      end if
+    end do
+    call mpi_abort_all ( '[ERROR] '//trim(open_bc_name)//': the manifold (501) of MOSE_open 1.0.0, a group of outlet and '// &
+      'inlet faces joined by a plenum, is not on the GPU (its 501 is the mean connection to one block face, written as '// &
+      'bs, fs)' )
+  end subroutine Open_Check_Manifolds
 
 end module MOSE_IO_BC_Open

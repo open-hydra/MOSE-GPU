@@ -79,6 +79,7 @@ contains
     use MOSE_Lib_Multirate_Base, only: obj_mr, mr_ptoc, mr_q, mr_q_async, mr_async_setup, mr_set_queue_expl, mr_set_queue_sync, &
                                        mr_landed, mr_output_landed, mr_t_land
     use MOSE_Mod_Multirate, only: MR_Macro_Step, MR_Macro_Step_Redo
+    use MOSE_IO_Ini_Open, only: open_dialect
 
     implicit none
     integer, intent(in)                   :: MGL
@@ -88,6 +89,7 @@ contains
     external :: External_Function
     ! Local
     logical  :: endsim, iosim, endmg, need_host_P, res_needs_host_P
+    logical  :: res_stop_   ! the residual criterion of the step (MOSE_open dialect: relative, steady runs only)
     logical  :: mr_land_on   !< mr-land: the time-based output of the multirate follows mr_output_landed
     integer  :: i_rk, i_strang, b
     real(R8) :: average(nres), time_old
@@ -259,6 +261,13 @@ contains
           call Omega_Relax_Source ( domain(level) )
           !$omp end single
         end if
+        ! MOSE_open Assemble_Residual: planar quasi-2D / 1-D cases with symmetry k (j) faces: w (v) not integrated
+        if ( freeze_w .or. freeze_v ) then
+          !$omp single
+          !$acc wait
+          call Zero_WV_Residual ( )
+          !$omp end single
+        end if
         call RK_Newstate ( domain(level), i_rk )             ! State update
         if ( mr_q_async() ) then   ! expl-async: the end of the stage
           !$omp single
@@ -356,17 +365,30 @@ contains
       end if
       call mpi_reduce_sum_r8_array(config%residuotot, nres)
       if (mpi_is_root) config % residuotot = sqrt ( config % residuotot ) ! L2 norm time derivative
+      ! MOSE_open dialect (MOSE_open 1.0.0 Mod_Explicit): the unit of res-threshold is the density residual of the first
+      ! iteration of the run, or the one read with a MOSE_open restart solution
+      if ( open_dialect .and. config % iter_from_call == 1 ) then
+        if ( mpi_is_root .and. .not. config % res_restored ) config % res_reference = config % residuotot(1)
+        config % res_restored = .false.
+      endif
     endif
 
     ! Determine simulation control flags on root, then broadcast to all ranks
     if (mpi_is_root) then
+      if ( open_dialect ) then
+        ! MOSE_open 1.0.0: res-threshold is a convergence test of steady runs (the change per iteration does not end a
+        ! time-accurate run); a steady run ends when its density residual has fallen by res-threshold from the first iteration
+        res_stop_ = ( .not. config % time_accurate .and. config % residuotot(1) <= config % restop * config % res_reference )
+      else
+        res_stop_ = ( config % residuotot(1) <= config % restop )
+      endif
       if (level == 1) then
         endsim = ( config % iter_from_call >= domain(1) % itermax ) &
-            .or. ( config % residuotot(1) <= config % restop ) &
+            .or. res_stop_ &
             .or. ( domain(1) % time >= config % timemax )
       else
         endmg = ( config % iter_from_call >= domain(level) % itermax ) &
-           .or. ( config % residuotot(1) <= config % restop ) &
+           .or. res_stop_ &
            .or. ( domain(level) % time >= config % timemax )
       endif
 
@@ -404,7 +426,7 @@ contains
   subroutine Setup_Device_Residency ( domain )
     use MOSE_Types_m
     use MOSE_Mod_MPI, only: is_local_block
-    use MOSE_Mod_BC,  only: Setup_BC_Device_Flat
+    use MOSE_Mod_BC,  only: Setup_BC_Device_Flat, Setup_Conn_Partner
     use MOSE_Field_m, only: field_is_allocated, field_alloc, pack_P_to_flat, field_update_P_flat_device
     use MOSE_Lib_Stencil_Metrics, only: Stencil_Device_Residency, Stencil_Mixed_Lists
     implicit none
@@ -482,6 +504,8 @@ contains
     ! such faces). Placed here so every later Fill_Ghost_Cell_local / BC kernel
     ! sees them resident.
     call Setup_BC_Device_Flat ( domain )
+    ! one flux per connection face: owner and partner cell of the 101/201 records (MOSE_open Connection_Fluxes)
+    call Setup_Conn_Partner ( domain )
   end subroutine Setup_Device_Residency
 
 

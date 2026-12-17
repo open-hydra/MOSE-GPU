@@ -16,37 +16,63 @@ module MOSE_Mod_BC_Time
 contains
 
 subroutine initialize(self,file,bar)
+  !> As MOSE_open 1.0.0 (Series_Data_m.f90 initialize): one (time, value) pair per line, blank lines and the
+  !> 'periodic' line are not pairs; a file that cannot be opened, without pairs, with a value that is not finite or with times
+  !> that decrease stops the run at set-up, with the name of the file (before: a missing table ran with no table, times
+  !> that decrease ran, BCInput «missing», «decreasing»). bar: the values in bar (the GPU dialect), multiplied by 1e5;
+  !> the MOSE_open dialect reads its tables in Pa.
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  use MOSE_Mod_MPI, only: mpi_abort_all
   implicit none
   class(time_bc_type), intent(inout) :: self
   character(len=*), intent(in)     :: file
   logical, intent(in)              :: bar
   character(len=256)               :: line
+  character(len=512)               :: msg
   integer :: ios, i
   integer :: UnitFree
 
   self%exists = .true.
-
-  self%n = -1
+  self%n = 0
 
   open(newunit=UnitFree, file = trim(file), status = 'OLD', action = 'READ', form = 'FORMATTED', iostat=ios)
-  ios = 0
-  do while (ios==0)
+  if (ios /= 0) call mpi_abort_all('[ERROR] Time table '//trim(file)//': the file cannot be opened')
+  do
     read(UnitFree,'(A)',iostat=ios) line
-    self%n = self%n+1
+    if (ios /= 0) exit
     if (index(line, 'periodic') > 0) then
       self%periodic = .true.
-      self%n = self%n -1 ! Do not count this one
+    elseif (len_trim(line) > 0) then
+      self%n = self%n + 1
     endif
   enddo
+  if (self%n < 1) call mpi_abort_all('[ERROR] Time table '//trim(file)//': no (time, value) pair in the file')
   rewind(UnitFree)
   allocate(self%time(1:self%n))
   allocate(self%var(1:self%n))
-  if (self%periodic) read(UnitFree,*) 
-  do i = 1, self%n
-    read(UnitFree,*) self%time(i), self%var(i)
+  i = 0
+  do while (i < self%n)
+    read(UnitFree,'(A)',iostat=ios) line
+    if (ios /= 0) exit
+    if (index(line, 'periodic') > 0 .or. len_trim(line) == 0) cycle
+    i = i + 1
+    read(line,*,iostat=ios) self%time(i), self%var(i)
+    if (ios /= 0) then
+      write(msg,'(A,I0,A)') '[ERROR] Time table '//trim(file)//', pair ', i, ': the line is not a time and a value'
+      call mpi_abort_all(trim(msg))
+    endif
+    if (.not. ieee_is_finite(self%time(i)) .or. .not. ieee_is_finite(self%var(i))) then
+      write(msg,'(A,I0,A)') '[ERROR] Time table '//trim(file)//', pair ', i, ': a value that is not finite (NaN or infinity)'
+      call mpi_abort_all(trim(msg))
+    endif
   enddo
   close(UnitFree)
-  
+  ! update interpolates between consecutive times: they must not decrease (two equal times make a jump)
+  if (self%n > 1) then
+    if (any(self%time(2:) < self%time(:self%n-1))) &
+      call mpi_abort_all('[ERROR] Time table '//trim(file)//': the times decrease')
+  endif
+
   if (bar) self%var = self%var*1d+5
 
 end subroutine initialize
@@ -67,7 +93,9 @@ pure function update(self,time) result(varout)
     if (period > 0d0) t_ = time_(1) + modulo(t_ - time_(1), period)
   endif
 
-  if (t_ == time_(1)) then
+  ! As MOSE_open 1.0.0: at or before the first instant the first value, after the last instant the last value (a table
+  ! that starts after the start of the run had no value before its first time: BCInput «late»)
+  if (t_ <= time_(1)) then
       varout = var_(1)
       return
   endif
@@ -78,6 +106,7 @@ pure function update(self,time) result(varout)
       return
     endif
   enddo
+  varout = var_(size(var_))
   endassociate
 
 end function update

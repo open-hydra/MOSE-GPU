@@ -117,7 +117,7 @@ contains
     use MOSE_Global_m,          only: RANS, VISC, ROTATING_FRAME, soot
     use MOSE_Lib_Extrapolation, only: Fill_Ghost_Cell, Extrapolate_Wall
     use MOSE_Mod_Thermo_Cache,  only: Refresh_Thermo_Cache, thermo_guard_report
-    use MOSE_Mod_Fluxes,        only: Fluxes
+    use MOSE_Mod_Fluxes,        only: Fluxes, freeze_w, freeze_v, Zero_WV_Residual
     use MOSE_Mod_BC,            only: BC_Fluxes
     use MOSE_Lib_RANS,          only: RANS_Source_Terms
     use MOSE_Lib_Newstate,      only: RK_Newstate
@@ -202,6 +202,10 @@ contains
     call mr_toc ( 7, l, ct_ )
     ! mr-nonlocal: the certificate of condition (4) at the start of the sub-step, on the start state (stage 1)
     if ( obj_mr%nonlocal > 0 .and. irk == 1 .and. obj_mr%L > 0 ) call mr_certificate ( domain, config, l, k )
+    if ( freeze_w .or. freeze_v ) then   ! MOSE_open: w (v) not integrated in planar quasi-2D / 1-D cases (Setup_Quasi2D_W)
+      !$acc wait
+      call Zero_WV_Residual ( )
+    end if
     call RK_Newstate ( domain, irk )
     obj_mr%in_stage = .false.
     call system_clock ( cw_ )                 ! the host has issued the whole stage: the rest is the device catching up

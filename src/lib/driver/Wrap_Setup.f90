@@ -49,6 +49,8 @@ contains
     use MOSE_Lib_Stencil_Metrics, only: Setup_Stencil_Metrics, stencil_vmet, stencil_on, rec_metric_mode
     use MOSE_Lib_BC, only: visc_metric_dev, conn_fast_dev
     use MOSE_Mod_Explicit, only: Setup_Device_Residency
+    use MOSE_Mod_Fluxes,   only: Setup_Quasi2D_W
+    use MOSE_IO_Ini_Open,  only: open_dialect
 
     implicit none
     type(MOSE_simulation_type), intent(inout) :: simulation
@@ -190,6 +192,12 @@ contains
         enddo
         ! mr-restart: the counters and the multirate partition of a native restart file (OUTPUT/field_state_r<rank>.bin)
         if ( .not. simulation%config%newrun ) call Read_Restart_State ( simulation )
+        ! MOSE_open dialect: the restart counters MOSE_open 1.0.0 writes with its solutions (the CFL ramp and the unit of
+        ! res-threshold go on from them, as MOSE_open)
+        if ( .not. simulation%config%newrun .and. open_dialect ) call Read_Open_Restart_Counters ( simulation%config )
+        ! MOSE_open: w (v) zero and not integrated in planar quasi-2D / 1-D cases with symmetry k (j) faces, on P before the
+        ! device copy
+        call Setup_Quasi2D_W ( simulation%domain(1) )
         call Setup_Device_Residency ( simulation%domain(1) )
         call Fill_Ghost_Cell_Setup ( simulation%domain(1) )
 
@@ -334,6 +342,68 @@ contains
 
   !> mr-restart: read OUTPUT/<field>_state_r<rank>.bin next to the native restart file (Wrap_Postprocess
   !> Write_Restart_State). Applied only if its time is the time of the field read, to the bit; else a warning and nothing.
+  !> The restart counters of a MOSE_open 1.0.0 solution (IO_Solution of MOSE_open: DATASETAUXDATA MOSE_ITERATION and
+  !> MOSE_RES_REFERENCE at the end of a Tecplot ASCII file): the iteration count of the finest level, which the CFL ramp goes
+  !> on from (Compute_dt), and the unit of res-threshold (Explicit_Step). Read from the tail of the restart file; a file
+  !> without them (a GPU solution, another format) leaves both as for a new run, as MOSE_open does with a file without
+  !> counters.
+  subroutine Read_Open_Restart_Counters ( config )
+    use iso_fortran_env, only: R8 => real64
+    use MOSE_Types_m,    only: config_type
+    use MOSE_IO_Solution, only: obj_io
+    use MOSE_Mod_MPI,    only: mpi_is_root
+    implicit none
+    type(config_type), intent(inout) :: config
+    ! Local
+    integer, parameter :: ntail = 8192
+    character(len=ntail) :: tail
+    integer :: u, ios, fsize, n0, nr
+    real(R8) :: v
+    logical :: fit, fres
+
+    fit = .false.; fres = .false.
+    if ( index(obj_io%nameinit, '.tec', back=.true.) /= len_trim(obj_io%nameinit) - 3 ) return
+    open ( newunit=u, file=trim(obj_io%nameinit), access='stream', form='unformatted', status='old', action='read', iostat=ios )
+    if ( ios /= 0 ) return
+    inquire ( unit=u, size=fsize )
+    nr = min(ntail, fsize)
+    n0 = fsize - nr + 1
+    tail = ' '
+    read ( u, pos=n0, iostat=ios ) tail(1:nr)
+    close ( u )
+    if ( ios /= 0 ) return
+    call aux ( 'MOSE_ITERATION', v, fit )
+    if ( fit ) config % restart_iteration = nint(v)
+    call aux ( 'MOSE_RES_REFERENCE', v, fres )
+    if ( fres ) then
+      config % res_reference = v
+      config % res_restored  = .true.
+    end if
+    if ( mpi_is_root .and. ( fit .or. fres ) ) write(*,'(A,I0,A,ES12.5,A)') &
+      ' [MOSE_open input] restart counters of the MOSE_open solution: iteration ', config % restart_iteration, &
+      ' (the CFL ramp goes on from it), residual reference ', config % res_reference, ' (the unit of res-threshold)'
+
+  contains
+
+    subroutine aux ( key, val, found )
+      character(len=*), intent(in) :: key
+      real(R8), intent(out) :: val
+      logical,  intent(out) :: found
+      integer :: k, q1, q2, e
+      found = .false.; val = 0.0_R8
+      k = index(tail(1:nr), 'DATASETAUXDATA '//key//' ')
+      if ( k == 0 ) return
+      q1 = index(tail(k:nr), '"') + k - 1
+      if ( q1 < k ) return
+      q2 = index(tail(q1+1:nr), '"') + q1
+      if ( q2 <= q1 ) return
+      read ( tail(q1+1:q2-1), *, iostat=e ) val
+      found = ( e == 0 )
+    end subroutine aux
+
+  end subroutine Read_Open_Restart_Counters
+
+
   subroutine Read_Restart_State ( simulation )
     use MOSE_Types_m
     use MOSE_IO_Solution, only: obj_io

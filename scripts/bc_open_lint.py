@@ -15,14 +15,21 @@ import sys
 # with Skip_BC_Record in src/lib/io/IO_BC_Open.f90).
 NO_PROPERTY = {0, 100, 200, 300, 400, 409}
 # Records with one property line.
-ONE_PROPERTY = set([101, 103, 201, 410, 420, 501, 502]) | set(range(301, 310)) | set(range(401, 409))
-# 102 (chimera) is variable length: an "ni" line plus one line per donor.
+ONE_PROPERTY = set([101, 103, 201, 410, 420]) | set(range(301, 310)) | set(range(401, 409)) | set(range(501, 507))
+# 102 (chimera) and 104 (chimera coupled with another solver) are variable length: an "ni" line plus one line per donor.
+VARIABLE = {102, 104}
 
 # Types MOSE_GPU refuses or restricts (kept in sync with IO_BC_Open.f90).
 RESTRICTED = {
     404: "exact only with rel_fac = 1",
     405: "the supersonic closure at any Mach; 'normal' along the face normal into the domain",
     409: "not supported",
+    502: "refused: the grain of MOSE_open 1.0.0 is not on the GPU",
+    503: "refused: gas-surface wall (melting) not on the GPU",
+    504: "refused: gas-surface wall (pyrolysis) not on the GPU",
+    505: "refused: gas-surface wall (surface reactions) not on the GPU",
+    506: "refused: gas-surface wall (pyrolysing ablator) not on the GPU",
+    104: "refused: chimera coupled with another solver not on the GPU",
 }
 
 
@@ -41,7 +48,7 @@ def walk(path):
         i += 1
         nrec += 1
         types[t] = types.get(t, 0) + 1
-        if t == 102:
+        if t in VARIABLE:
             n = lines[i].split()
             i += 1 + int(n[0]) + int(n[1])
         elif t in ONE_PROPERTY:

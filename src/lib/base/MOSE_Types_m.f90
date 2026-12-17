@@ -113,6 +113,16 @@ module MOSE_Types_m
     integer, dimension(:), allocatable               :: bc_bf, bc_typ        ! per-face local face id (1..6) and BC type
     integer, dimension(:), allocatable               :: bc_blk_lo, bc_blk_hi ! per-block [lo,hi] range into the above (size nb)
     integer, dimension(:), allocatable               :: bc_perm             ! sorted position i -> source bc(:) index (block-major,face-major; see Setup_BC_Device)
+    ! One flux per connection face (MOSE_open 1.0.0 Pair_Connections / Connection_Fluxes): per sorted record, for the type-1
+    ! records (101, 201) only, (1) 1 if the record owns the face (the CPU rule), (2) the flat index in P_flat of the partner
+    ! cell when its block is on this rank (0 otherwise), (3) the row length pi and (4) the plane length pi*pj of that block.
+    ! The record that does not own the face reads the owner's shock sensor there (Setup_Conn_Partner, bc_record_apply.inc).
+    integer, dimension(:,:), allocatable             :: bc_conn             ! (4, nbound)
+    ! The gas entering through the 400 faces (MOSE_open 1.0.0 Note_400_Entering / Report_400_Entering_Lines): per sorted
+    ! record, the slot of a type-11 record in bc_x400 (0 for the other types); bc_x400(slot) = -w1/a1 of the gas of the
+    ! boundary cell at the last evaluation of the face when it moves into the domain, 0 when it leaves (Setup_400_Report)
+    integer,  dimension(:), allocatable              :: bc_s400
+    real(R8), dimension(:), allocatable              :: bc_x400
     ! Flat per-face inflow/outflow (type 4) scalars + the
     ! tangential face vector (precomputed from node geometry). Filled for type-4
     ! faces by Setup_BC_Device; bc_p0 is refreshed per step for time-varying inlets.
@@ -175,6 +185,13 @@ module MOSE_Types_m
   type :: config_type
     logical         :: newrun           ! Flag di restart
     real(R8)        :: restop           ! Residuo min. per arresto esecuzione
+    ! MOSE_open dialect (MOSE_open 1.0.0 Mod_Explicit): the unit of res-threshold, the density residual of the first iteration
+    ! of the run, or the one stored by MOSE_open with the restart solution (res_restored: the first iteration keeps it)
+    real(R8)        :: res_reference = 0.0_R8
+    logical         :: res_restored = .false.
+    ! ... and the iteration count of the finest level stored by MOSE_open with the restart solution (MOSE_ITERATION), which
+    ! the CFL ramp goes on from (0: none read)
+    integer         :: restart_iteration = 0
     integer         :: itermax          ! Numero max iterate per arresto esecuzione
     real(R8)        :: timemax          ! Tempo max per arresto esecuzione 
     integer         :: diter_shell      ! Shell update

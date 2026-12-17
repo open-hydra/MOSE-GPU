@@ -31,6 +31,7 @@ onto a closure of the GPU code.
 | MOSE type | Boundary |
 |---|---|
 | 103 | coupled multi-solver wall |
+| 104 | coupled multi-solver chimera |
 | 303, 304, 305–309 | walls with radiation, pyrolysis and the other wall models |
 | 409 | other inlets |
 | 502 | solid-rocket-motor grain |

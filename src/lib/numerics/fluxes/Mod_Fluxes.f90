@@ -4,6 +4,10 @@ module MOSE_Mod_Fluxes
   implicit none
   private
   public  :: Fluxes
+  public  :: Setup_Quasi2D_W, Zero_WV_Residual
+  !> MOSE_open 1.0.0 Setup_Quasi2D_W: w (planar quasi-2D or 1-D case, symmetry k faces) and v (1-D case, symmetry j faces) set
+  !> to zero and not integrated (their residual zeroed before every state update, Zero_WV_Residual)
+  logical, public :: freeze_w = .false., freeze_v = .false.
 
 contains
 
@@ -502,5 +506,112 @@ contains
     end do
   end subroutine Fluxes_Pack
 
+
+  !> MOSE_open 1.0.0 Setup_Quasi2D_W (Mod_Fluxes.f90:37-140 of MOSE_open).
+  !> A planar quasi-2D case (one cell in k, ndir = 2, no wedge angle) whose k faces are all symmetry
+  !> planes (300, GPU type 3) gives w the mode dw/dt = -2 a w / dz between the two mirror planes, far outside the stability
+  !> region at the time step of the in-plane cells: round-off in w grows. As MOSE_open: w = 0 at every step and the z momentum not
+  !> integrated (freeze_w); a 1-D case (ndir = 1) the same for w with symmetry k faces and for v with symmetry j faces
+  !> (freeze_v). The faces must be planes normal to their axis (unit normal off the axis at most tol_plane), else the velocity
+  !> is integrated, with the MOSE_open warning. Null or periodic k faces and wedges are left as they are. Host, on P, before
+  !> the device residency (Wrap_Setup). Only in the MOSE_open dialect; the GPU dialect is as before.
+  subroutine Setup_Quasi2D_W ( domain )
+    use MOSE_Types_m
+    use MOSE_Global_m,    only: ndir, nv, nw
+    use MOSE_Lib_Metrics, only: delthe
+    use MOSE_Mod_MPI,     only: mpi_is_root, is_local_block, mpi_allreduce_min_r8
+    use MOSE_IO_Ini_Open, only: open_dialect
+    implicit none
+    type(MOSE_domain_type), intent(inout) :: domain
+    ! Local
+    real(R8), parameter :: tol_plane = 1.0e-10_R8
+    integer  :: i, j, k, b, nj, nk, nsymj, nsym, n(3)
+    real(R8) :: offj, offk, offj_all, offk_all, m
+
+    freeze_w = .false.
+    freeze_v = .false.
+    if ( .not. open_dialect ) return
+    nj = 0; nk = 0; nsymj = 0; nsym = 0
+    do i = 1, domain % nbound
+      select case ( domain % bc(i) % f )
+      case (3, 4)
+        nj = nj + 1
+        if ( domain % bc(i) % type == 3 ) nsymj = nsymj + 1
+      case (5, 6)
+        nk = nk + 1
+        if ( domain % bc(i) % type == 3 ) nsym = nsym + 1
+      end select
+    enddo
+    freeze_w = ( ( ndir == 2 .or. ndir == 1 ) .and. delthe >= 0d0 .and. delthe <= 0d0 .and. nk > 0 .and. nsym == nk )
+    freeze_v = ( ndir == 1 .and. nj > 0 .and. nsymj == nj )
+    if ( freeze_v .or. freeze_w ) then
+      offj = 0.0_R8
+      offk = 0.0_R8
+      do b = 1, domain % nb
+        if (.not. is_local_block(b)) cycle
+        n = domain % blk(b) % dim
+        do k = 1, n(3); do j = 0, n(2); do i = 1, n(1)
+          offj = max ( offj, abs(domain % blk(b) % fm2(1,i,j,k)), abs(domain % blk(b) % fm2(3,i,j,k)) )
+        enddo; enddo; enddo
+        do k = 0, n(3); do j = 1, n(2); do i = 1, n(1)
+          offk = max ( offk, abs(domain % blk(b) % fm3(1,i,j,k)), abs(domain % blk(b) % fm3(2,i,j,k)) )
+        enddo; enddo; enddo
+      enddo
+      call mpi_allreduce_min_r8 ( -offj, m ); offj_all = -m      ! the largest over the ranks
+      call mpi_allreduce_min_r8 ( -offk, m ); offk_all = -m
+      if ( freeze_v .and. .not. offj_all <= tol_plane ) then
+        if ( mpi_is_root ) write(*,'(A,ES9.2,A)') &
+          ' [WARNING] 1-D case with symmetry (300) j faces that are not planes normal to y (unit normal off y by up to', &
+          offj_all, '): the y velocity is integrated, and its mode across the cells can limit the time step.'
+        freeze_v = .false.
+      endif
+      if ( freeze_w .and. .not. offk_all <= tol_plane ) then
+        if ( mpi_is_root .and. ndir == 2 ) write(*,'(A,ES9.2,A)') &
+          ' [WARNING] Quasi-2D case with symmetry (300) k faces that are not planes normal to z (unit normal off z by up to', &
+          offk_all, '): the z velocity is integrated, and its mode across the layer can limit the time step.'
+        if ( mpi_is_root .and. ndir == 1 ) write(*,'(A,ES9.2,A)') &
+          ' [WARNING] 1-D case with symmetry (300) k faces that are not planes normal to z (unit normal off z by up to', &
+          offk_all, '): the z velocity is integrated, and its mode across the cells can limit the time step.'
+        freeze_w = .false.
+      endif
+    endif
+    if ( .not. ( freeze_w .or. freeze_v ) ) return
+    do b = 1, domain % nb
+      if (.not. is_local_block(b)) cycle
+      if ( freeze_w ) domain % blk(b) % P(nw,:,:,:) = 0.0_R8
+      if ( freeze_v ) domain % blk(b) % P(nv,:,:,:) = 0.0_R8
+    enddo
+    if ( mpi_is_root ) then
+      if ( freeze_w .and. ndir == 2 ) write(*,'(A)') &
+        ' [WARNING] Quasi-2D case with symmetry (300) k faces: the z velocity is set to zero and not integrated.'
+      if ( freeze_w .and. ndir == 1 ) write(*,'(A)') &
+        ' [WARNING] 1-D case with symmetry (300) k faces: the z velocity is set to zero and not integrated.'
+      if ( freeze_v ) write(*,'(A)') &
+        ' [WARNING] 1-D case with symmetry (300) j faces: the y velocity is set to zero and not integrated.'
+    endif
+  end subroutine Setup_Quasi2D_W
+
+
+  !> With freeze_w / freeze_v (Setup_Quasi2D_W), zero the z / y momentum residual of every cell in the resident R_flat before
+  !> the state update (MOSE_open Zero_W_Residual / Zero_V_Residual, called at the end of Assemble_Residual). Synchronous kernel.
+  subroutine Zero_WV_Residual ( )
+    use MOSE_Global_m, only: nv, nw
+    use MOSE_Field_m,  only: R_flat, ncell_total
+    implicit none
+    integer :: c, nc
+    nc = ncell_total
+    if ( freeze_w ) then
+      !$acc parallel loop present(R_flat)
+      do c = 1, nc
+        R_flat(c,nw) = 0.0_R8
+      end do
+    end if
+    if ( freeze_v ) then
+      !$acc parallel loop present(R_flat)
+      do c = 1, nc
+        R_flat(c,nv) = 0.0_R8
+      end do
+    end if
+  end subroutine Zero_WV_Residual
 
 end module MOSE_Mod_Fluxes
